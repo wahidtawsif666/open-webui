@@ -9,6 +9,7 @@ from open_webui.models.access_grants import (
     AccessGrantModel,
     AccessGrants,
 )
+from open_webui.models.files import File
 from open_webui.models.groups import Groups
 from open_webui.models.users import User
 from open_webui.utils.validate import validate_image_url
@@ -291,9 +292,10 @@ class ChannelTable:
         """
         users = set(user_ids or [])
 
-        for group_id in group_ids or []:
-            group_user_ids = await Groups.get_group_user_ids_by_id(group_id, include_inherited=True, db=db)
-            users.update(group_user_ids)
+        group_user_ids = await Groups.get_group_user_ids_by_ids(
+            list(set(group_ids or [])), include_inherited=True, db=db
+        )
+        users.update(*group_user_ids.values())
 
         if users:
             async with get_async_db_context(db) as db:
@@ -809,7 +811,11 @@ class ChannelTable:
     ) -> list[ChannelModel]:
         async with get_async_db_context(db) as db:
             # 1. Determine which channels have this file
-            result = await db.execute(select(ChannelFile).filter(ChannelFile.file_id == file_id))
+            result = await db.execute(
+                select(ChannelFile)
+                .join(File, File.id == ChannelFile.file_id)
+                .filter(ChannelFile.file_id == file_id, ChannelFile.user_id == File.user_id)
+            )
             channel_file_rows = result.scalars().all()
             channel_ids = [row.channel_id for row in channel_file_rows]
 
@@ -978,12 +984,19 @@ class ChannelTable:
         db: Optional[AsyncSession] = None,
     ) -> bool:
         try:
+            from open_webui.models.messages import Message
+
             async with get_async_db_context(db) as db:
                 result = await db.execute(select(ChannelFile).filter_by(channel_id=channel_id, file_id=file_id))
                 channel_file = result.scalars().first()
                 if not channel_file:
                     return False
 
+                message = await db.get(Message, message_id)
+                if message.user_id != await db.scalar(select(File.user_id).filter_by(id=file_id)):
+                    return False
+
+                channel_file.user_id = message.user_id
                 channel_file.message_id = message_id
                 channel_file.updated_at = int(time.time())
 

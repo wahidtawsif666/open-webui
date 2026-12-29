@@ -22,7 +22,7 @@ from open_webui.models.chat_messages import ChatMessage, ChatMessages
 from open_webui.models.folders import Folders
 from open_webui.models.tags import Tags, delete_resource_tags, get_tag_id, resource_tag_filter
 from open_webui.runs import has_active_runs
-from open_webui.utils.misc import get_output_text, sanitize_data_for_db, sanitize_text_for_db
+from open_webui.utils.misc import get_output_text, limit_search_terms, sanitize_data_for_db, sanitize_text_for_db
 from open_webui.utils.session_records import has_pending_tool_approval
 from pydantic import BaseModel, ConfigDict, field_validator
 from sqlalchemy import (
@@ -90,7 +90,7 @@ def chat_search_content_query(text: str) -> str:
 
 
 def chat_search_terms(text: str) -> list[str]:
-    return list(dict.fromkeys(re.findall(r'[a-z0-9]+', text.lower())))[:12]
+    return limit_search_terms(re.findall(r'[a-z0-9]+', text.lower()))
 
 
 def chat_message_list(chat: dict) -> list:
@@ -503,7 +503,10 @@ class ChatTable:
 
     async def _with_history(self, chat: Chat, db: AsyncSession) -> ChatModel:
         """The chat model with chat.history built from its message rows."""
-        return (await self._with_histories([chat], db=db))[0]
+        model = (await self._with_histories([chat], db=db))[0]
+        model.chat = self._clean_null_bytes(model.chat)
+        self._repair_chat_current_id(model.chat)
+        return model
 
     async def _with_histories(self, chats: list[Chat], db: AsyncSession) -> list[ChatModel]:
         """The chat models with chat.history built from their message rows, in one query."""
@@ -1912,20 +1915,17 @@ class ChatTable:
                 if chat_item is None:
                     return None
 
-                model = await self._with_history(chat_item, db=session)
-                model.chat = self._clean_null_bytes(model.chat)
-                self._repair_chat_current_id(model.chat)
-                return model
+                return await self._with_history(chat_item, db=session)
 
         except Exception:
             return None
 
-    async def get_chat_metadata_by_id(self, id: str) -> Row | None:
+    async def get_chat_metadata_by_id(self, id: str, db: AsyncSession | None = None) -> Row | None:
         """
         Fetch a chat's row columns without its messages, which live in chat_message rows.
         """
         try:
-            async with get_async_db_context() as session:
+            async with get_async_db_context(db) as session:
                 result = await session.execute(
                     select(
                         Chat.id,
@@ -1935,6 +1935,7 @@ class ChatTable:
                         Chat.variables,
                         Chat.folder_id,
                         Chat.current_message_id,
+                        Chat.share_id,
                     ).filter_by(id=id)
                 )
                 return result.first()
@@ -1975,10 +1976,7 @@ class ChatTable:
                 if not chat:
                     return None
 
-                model = await self._with_history(chat, db=session)
-                model.chat = self._clean_null_bytes(model.chat)
-                self._repair_chat_current_id(model.chat)
-                return model
+                return await self._with_history(chat, db=session)
 
         except Exception:
             return None
@@ -1994,8 +1992,15 @@ class ChatTable:
     ) -> ChatModel | None:
         if user.role not in {'user', 'admin'}:
             return None
-        chat = chat if chat is not None else await self.get_chat_by_id(id, db=db)
-        if chat and await self.has_chat_access(id, user, db=db, permission=permission, chat=chat):
+        if chat is None:
+            async with get_async_db_context(db) as session:
+                chat_item = await session.get(Chat, id)
+                if not chat_item or not await self.has_chat_access(
+                    id, user, db=session, permission=permission, chat=chat_item
+                ):
+                    return None
+                return await self._with_history(chat_item, db=session)
+        if await self.has_chat_access(id, user, db=db, permission=permission, chat=chat):
             return ChatModel.model_validate(chat)
         return None
 
@@ -2306,7 +2311,7 @@ class ChatTable:
         Search chats without loading their bodies, with pagination applied in SQL.
         where adds a condition the chats must also meet.
         """
-        search_text = sanitize_text_for_db(search_text).lower().strip()
+        search_text = sanitize_text_for_db(search_text[:500]).lower().strip()
 
         if not search_text and where is None:
             return await self.get_chat_list_by_user_id(
@@ -2412,7 +2417,7 @@ class ChatTable:
                     stmt = stmt.filter(exact_match_clause)
 
             # Every tag must match, unless 'none' asks for untagged chats.
-            for tag_id in ['none'] if 'none' in tag_ids else tag_ids:
+            for tag_id in ['none'] if 'none' in tag_ids else limit_search_terms(tag_ids):
                 stmt = stmt.filter(resource_tag_filter('chat', Chat.id, [tag_id]))
 
             if dialect_name == 'postgresql':

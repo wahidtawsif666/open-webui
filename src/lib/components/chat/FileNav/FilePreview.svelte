@@ -8,10 +8,11 @@
 	import MarkdownDocument from './MarkdownDocument.svelte';
 	import { settings, config } from '$lib/stores';
 	import { injectCsp } from '$lib/utils/csp';
-	import { parseCsv, sanitizeSvg } from '$lib/utils';
+	import { parseCsv } from '$lib/utils';
 	import Spinner from '../../common/Spinner.svelte';
 	import PdfPagesPreview from '../../common/PdfPagesPreview.svelte';
 	import PanzoomContainer from '../../common/PanzoomContainer.svelte';
+	import SVGContent from '../../common/SVGContent.svelte';
 	import DocxPreview from '../../common/DocxPreview.svelte';
 	import PptxPreview from '../../common/PptxPreview.svelte';
 	import JsonTreeView from './JsonTreeView.svelte';
@@ -238,6 +239,21 @@
 		? 'overflow-hidden'
 		: 'overflow-y-auto'} min-h-0 min-w-0 relative h-full"
 >
+	<div class="sr-only" aria-live="polite" aria-atomic="true">
+		{!fileLoading &&
+		(fileImageUrl ??
+			fileVideoUrl ??
+			fileAudioUrl ??
+			filePdfData ??
+			fileSqliteData ??
+			fileModelData ??
+			fileDocxData ??
+			excelWorkbook ??
+			fileOfficeSlides ??
+			fileContent) === null
+			? $i18n.t('Could not read file.')
+			: ''}
+	</div>
 	<!-- File preview -->
 	{#if fileLoading}
 		<div class="flex items-center justify-center h-full">
@@ -337,12 +353,13 @@
 					bind:this={fileCodeEditorRef}
 					bind:value={codeValue}
 					filePath={selectedFile}
+					ariaLabel={$i18n.t('File content')}
 					onSave={readOnly ? null : saveCodeFile}
 					{searchTarget}
 				/>
 			</div>
 		{:else if isHtml && !showRaw && (previewPending || previewError)}
-			{#if previewError}<p role="alert">{previewError}</p>{:else}<Spinner />{/if}
+			{#if previewError}<p>{previewError}</p>{:else}<Spinner />{/if}
 		{:else if isHtml && !showRaw && serveUrl}
 			{#if overlay}
 				<div class="absolute top-0 start-0 end-0 bottom-0 z-10"></div>
@@ -351,9 +368,9 @@
 				src={serveUrl}
 				sandbox="{(allowScripts ?? $settings?.iframeSandboxAllowScripts ?? true)
 					? 'allow-scripts'
-					: ''}{($settings?.iframeSandboxAllowDownloads ?? true)
+					: ''}{allowScripts !== false && ($settings?.iframeSandboxAllowDownloads ?? true)
 					? ' allow-downloads'
-					: ''}{($settings?.iframeSandboxAllowForms ?? true)
+					: ''}{allowScripts !== false && ($settings?.iframeSandboxAllowForms ?? true)
 					? ' allow-forms'
 					: ''}{($settings?.iframeSandboxAllowSameOrigin ?? false) ? ' allow-same-origin' : ''}"
 				class="w-full h-full border-none bg-base-0"
@@ -367,9 +384,9 @@
 				srcdoc={injectCsp(fileContent, $config?.ui?.iframe_csp ?? '')}
 				sandbox="{(allowScripts ?? $settings?.iframeSandboxAllowScripts ?? true)
 					? 'allow-scripts'
-					: ''}{($settings?.iframeSandboxAllowDownloads ?? true)
+					: ''}{allowScripts !== false && ($settings?.iframeSandboxAllowDownloads ?? true)
 					? ' allow-downloads'
-					: ''}{($settings?.iframeSandboxAllowForms ?? true)
+					: ''}{allowScripts !== false && ($settings?.iframeSandboxAllowForms ?? true)
 					? ' allow-forms'
 					: ''}{($settings?.iframeSandboxAllowSameOrigin ?? false) ? ' allow-same-origin' : ''}"
 				class="w-full h-full border-none bg-base-0"
@@ -442,7 +459,7 @@
 					className="svg-preview w-full h-full flex items-center justify-center p-3"
 					options={{ zoomDoubleClickSpeed: 1 }}
 				>
-					{@html sanitizeSvg(fileContent)}
+					<SVGContent svg={fileContent} alt={selectedFile?.split('/').pop()} />
 				</PanzoomContainer>
 			{/key}
 		{:else}
@@ -454,6 +471,7 @@
 					bind:this={fileCodeEditorRef}
 					bind:value={codeValue}
 					filePath={selectedFile}
+					ariaLabel={$i18n.t('File content')}
 					onSave={readOnly ? null : saveCodeFile}
 				/>
 			</div>
@@ -495,7 +513,7 @@
 				type="button"
 				class="h-7 min-w-12 shrink-0 rounded-md px-1.5 py-1 text-center text-[0.6875rem] font-normal tabular-nums text-base-500 transition hover:bg-base-100 dark:text-base-400 dark:hover:bg-base-800"
 				on:click={() => panzoomRef?.reset()}
-				aria-label={$i18n.t('Reset zoom')}
+				aria-label={`${$i18n.t('Reset zoom')}: ${Math.round(imageZoomLevel * 100)}%`}
 			>
 				{Math.round(imageZoomLevel * 100)}%
 			</button>
@@ -522,6 +540,8 @@
 			<slot name="toolbar" />
 		</div>
 	{/if}
+
+	<div class="sr-only" aria-live="polite" aria-atomic="true">{showRaw ? '' : previewError}</div>
 </div>
 
 <style>

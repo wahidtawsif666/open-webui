@@ -64,6 +64,7 @@
 		DEFAULT_USER_ROLE: $i18n.t('settings.admin.authentication.defaultUserRole.label'),
 		DEFAULT_GROUP_ID: $i18n.t('settings.admin.authentication.defaultGroup.label'),
 		ENABLE_LOGIN_FORM: $i18n.t('settings.admin.authentication.loginForm.label'),
+		ENABLE_PASSWORD_CHANGE_FORM: $i18n.t('settings.admin.authentication.passwordChangeForm.label'),
 		ENABLE_SIGNUP: $i18n.t('settings.admin.authentication.newSignUps.label'),
 		ENABLE_API_KEYS: $i18n.t('settings.admin.authentication.apiKeys.label'),
 		ENABLE_API_KEYS_ENDPOINT_RESTRICTIONS: $i18n.t(
@@ -285,6 +286,19 @@
 					<Switch bind:state={adminConfig.ENABLE_LOGIN_FORM} ariaLabelledbyId={labelId} />
 				</AdminSettingRow>
 
+				{#if adminConfig.ENABLE_LOGIN_FORM}
+					<AdminSettingRow
+						label={$i18n.t('settings.admin.authentication.passwordChangeForm.label')}
+						description={$i18n.t('settings.admin.authentication.passwordChangeForm.description')}
+						let:labelId
+					>
+						<Switch
+							bind:state={adminConfig.ENABLE_PASSWORD_CHANGE_FORM}
+							ariaLabelledbyId={labelId}
+						/>
+					</AdminSettingRow>
+				{/if}
+
 				<AdminSettingRow
 					label={$i18n.t('settings.admin.authentication.newSignUps.label')}
 					description={$i18n.t('settings.admin.authentication.newSignUps.description')}
@@ -451,10 +465,12 @@
 				{/if}
 
 				<AdminSettingField
+					forId="pending-user-overlay-title"
 					label={$i18n.t('settings.admin.authentication.pendingUserOverlayTitle.label')}
 					description={$i18n.t('settings.admin.authentication.pendingUserOverlayTitle.description')}
 				>
 					<Textarea
+						id="pending-user-overlay-title"
 						className={textareaClass}
 						placeholder={$i18n.t(
 							'Enter a title for the pending user info overlay. Leave empty for default.'
@@ -465,12 +481,14 @@
 				</AdminSettingField>
 
 				<AdminSettingField
+					forId="pending-user-overlay-content"
 					label={$i18n.t('settings.admin.authentication.pendingUserOverlayContent.label')}
 					description={$i18n.t(
 						'settings.admin.authentication.pendingUserOverlayContent.description'
 					)}
 				>
 					<Textarea
+						id="pending-user-overlay-content"
 						className={textareaClass}
 						placeholder={$i18n.t(
 							'Enter content for the pending user info overlay. Leave empty for default.'

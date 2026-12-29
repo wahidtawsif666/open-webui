@@ -108,6 +108,12 @@
 </script>
 
 <section aria-label={$i18n.t('Git accounts')} class="text-xs text-base-600 dark:text-base-400">
+	<div class="sr-only" aria-live="polite" aria-atomic="true">{addError}</div>
+
+	<div class="sr-only" aria-live="polite" aria-atomic="true">
+		{[...new Set(rows.map((row) => row.error ?? ''))].join(' ')}
+	</div>
+
 	<div class="px-4 pb-1 text-base-500 dark:text-base-400">
 		{$i18n.t(
 			'Sign-ins this machine uses to clone, push and pull, and for pull requests and issues, in the Git panel, terminals and agents.'
@@ -118,7 +124,7 @@
 			<div class="flex justify-center py-6"><Spinner className="size-4" /></div>
 		{:else}
 			{#each rows.filter((row) => !row.account) as row (row.name)}
-				<div role="alert" class="px-2 py-1.5 break-words text-red-600 dark:text-red-400">
+				<div class="px-2 py-1.5 break-words text-red-600 dark:text-red-400">
 					{row.error}
 				</div>
 			{/each}
@@ -148,6 +154,7 @@
 								type="button"
 								class="shrink-0 text-base-500 hover:text-base-800 dark:hover:text-base-200"
 								data-focus-row={row.name}
+								aria-expanded={row.account.account ? undefined : open === row.name}
 								aria-busy={busy === row.name}
 								on:click={() => {
 									if (busy) return;
@@ -179,10 +186,7 @@
 							</button>
 						{/if}
 					</div>
-					{#if row.error}<div
-							role="alert"
-							class="ps-3.5 pt-1 break-words text-red-600 dark:text-red-400"
-						>
+					{#if row.error}<div class="ps-3.5 pt-1 break-words text-red-600 dark:text-red-400">
 							{row.error}
 						</div>{/if}
 					{#if open === row.name && row.account && !row.account.account}
@@ -255,10 +259,7 @@
 							{/each}
 						</div>
 					{/if}
-					{#if addError}<div
-							role="alert"
-							class="ps-3.5 pt-1 break-words text-red-600 dark:text-red-400"
-						>
+					{#if addError}<div class="ps-3.5 pt-1 break-words text-red-600 dark:text-red-400">
 							{addError}
 						</div>{/if}
 				{:else}

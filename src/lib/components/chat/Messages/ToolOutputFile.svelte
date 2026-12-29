@@ -20,6 +20,7 @@
 	export let item: any;
 	export let chatId = '';
 	export let modelId: string | null = null;
+	export let allowEmbeds: boolean = false;
 
 	const i18n = getContext<Writable<i18nType>>('i18n');
 
@@ -50,7 +51,7 @@
 
 	$: fileId =
 		item?.source === 'open_webui'
-			? (String(item.path ?? '').match(/^\/api\/v1\/files\/([^/]+)\/content$/)?.[1] ?? '')
+			? (String(item.path ?? '').match(/^\/api\/v1\/files\/([a-f0-9-]+)\/content$/i)?.[1] ?? '')
 			: '';
 	// Content URLs have no extension; use the filename to select the preview.
 	$: path = String(fileId ? item.name : item?.full_path || item?.path || '');
@@ -297,6 +298,7 @@
 					{targetPage}
 					bind:selectedExcelSheet
 					readOnly={true}
+					allowScripts={allowEmbeds ? undefined : false}
 				/>
 				{#if !loading && fileImageUrl === null && fileVideoUrl === null && fileAudioUrl === null && filePdfData === null && fileSqliteData === null && fileModelData === null && fileDocxData === null && fileContent === null && excelWorkbook === null && fileOfficeSlides === null}
 					<div

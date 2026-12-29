@@ -2,6 +2,7 @@
 
 import hashlib
 import hmac
+import logging
 import time
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
@@ -21,6 +22,8 @@ from open_webui.utils.auth import ALGORITHM, SESSION_SECRET, create_token, decod
 from open_webui.utils.misc import parse_duration
 from open_webui.utils.session_binding import BrowserProof, verify_browser_binding
 from starlette.requests import HTTPConnection
+
+log = logging.getLogger(__name__)
 
 REFRESH_COOKIE = 'refresh_token'
 AUTH_PATH = '/api/v1/auths'
@@ -155,9 +158,13 @@ async def same_origin(request: HTTPConnection) -> bool:
     if site or not origin or origin == 'null':
         return False
     # WebSocket handshakes use an HTTP(S) Origin, including on WSS.
-    expected = urlsplit(await Config.get('webui.url') or str(request.base_url))
-    scheme = {'ws': 'http', 'wss': 'https'}.get(expected.scheme, expected.scheme)
-    return origin == f'{scheme}://{expected.netloc}'
+    # The app may also be served from an address other than the configured URL.
+    for url in (str(request.base_url), await Config.get('webui.url')):
+        expected = urlsplit(url or '')
+        scheme = {'ws': 'http', 'wss': 'https'}.get(expected.scheme, expected.scheme)
+        if origin == f'{scheme}://{expected.netloc}':
+            return True
+    return False
 
 
 async def require_same_origin(request: Request):
@@ -175,6 +182,8 @@ async def socket_token(connection: HTTPConnection, bearer: str | None) -> str | 
     )
     if cookie and (is_polling or await same_origin(connection)):
         return cookie
+    if cookie:
+        log.warning('WebSocket sign-in ignored: Origin does not match. Set the WebUI URL or preserve the Host header.')
     return None
 
 

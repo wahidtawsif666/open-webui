@@ -318,6 +318,10 @@
 				{#each slideComments as comment, index (comment.id)}
 					{#if comment.location?.kind === 'slide'}
 						<button
+							aria-current={selectedComment?.id === comment.id ||
+							selectedComment?.parentId === comment.id
+								? 'true'
+								: undefined}
 							type="button"
 							data-slide-comment={comment.id}
 							data-file-comment-id={comment.id}
@@ -413,7 +417,7 @@
 				type="button"
 				class="shrink-0 min-w-12 h-7 px-1.5 py-1 text-center text-[0.6875rem] font-normal text-base-500 dark:text-base-400 rounded-md hover:bg-base-100 dark:hover:bg-base-800 transition tabular-nums"
 				on:click={resetView}
-				aria-label={$i18n.t('Reset zoom')}
+				aria-label={`${$i18n.t('Reset zoom')}: ${Math.round(zoomLevel * 100)}%`}
 			>
 				{Math.round(zoomLevel * 100)}%
 			</button>

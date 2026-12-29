@@ -11,11 +11,14 @@
 	import Switch from '$lib/components/common/Switch.svelte';
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
 	import { settings } from '$lib/stores';
+	import { withListFocus } from '$lib/utils/listFocus';
 
 	export let show = false;
 	export let onSave = () => {};
 
 	export let floatingActionButtons = null;
+
+	let listElement: HTMLDivElement;
 
 	const submitHandler = async () => {
 		onSave(floatingActionButtons);
@@ -61,12 +64,13 @@
 						submitHandler();
 					}}
 				>
-					<div>
+					<div bind:this={listElement}>
 						<div class="text-xs flex items-center justify-between mb-2">
-							<div class="font-normal">{$i18n.t('Actions')}</div>
+							<div id="floating-actions-label" class="font-normal">{$i18n.t('Actions')}</div>
 
 							<div class="flex items-center gap-2 text-base-500 dark:text-base-400">
 								<button
+									aria-labelledby="floating-actions-label floating-actions-state"
 									type="button"
 									on:click={() => {
 										if (floatingActionButtons === null) {
@@ -90,15 +94,16 @@
 									}}
 								>
 									{#if floatingActionButtons === null}
-										<span class="">{$i18n.t('Default')}</span>
+										<span id="floating-actions-state">{$i18n.t('Default')}</span>
 									{:else}
-										<span class="">{$i18n.t('Custom')}</span>
+										<span id="floating-actions-state">{$i18n.t('Custom')}</span>
 									{/if}
 								</button>
 
 								{#if floatingActionButtons !== null}
 									<button
 										aria-label={$i18n.t('Add')}
+										data-focus-fallback
 										class=""
 										type="button"
 										on:click={() => {
@@ -162,11 +167,13 @@
 									<button
 										class="ps-3 text-xs flex rounded-sm transition"
 										aria-label={$i18n.t('Remove action')}
-										on:click={() => {
-											floatingActionButtons = floatingActionButtons.filter(
-												(b) => b.id !== button.id
-											);
-										}}
+										data-focus-row={button.id}
+										on:click={() =>
+											withListFocus(listElement, button, () => {
+												floatingActionButtons = floatingActionButtons.filter(
+													(b) => b.id !== button.id
+												);
+											})}
 										type="button"
 									>
 										<Minus className="h-4 w-4" />

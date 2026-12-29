@@ -71,15 +71,17 @@ from open_webui.routers.memories import (
     search_memories as _search_memories,
 )
 from open_webui.routers.retrieval import search_web as _search_web
-from open_webui.socket.main import close_changed_note_documents, sio
+from open_webui.socket.main import close_changed_note_documents, refresh_access, sio
 from open_webui.tools.visualizations import render_visualization  # noqa: F401 — re-exported
 from open_webui.tools.knowledge_fs import kb_exec  # noqa: F401 — re-exported
 from open_webui.utils.access_control.files import has_access_to_note_files
 from open_webui.utils.access_control.folders import has_folder_write_access
 from open_webui.utils.access_control.notes import has_note_access
+from open_webui.utils.artifacts import ArtifactOperation
 from open_webui.utils.chat_id import is_saved_chat_id, is_temporary_chat_id
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.memory import get_chat_search_condition
+from open_webui.utils.misc import limit_search_terms
 from open_webui.utils.notifications import notify_target
 from open_webui.utils.sanitize import sanitize_code
 from open_webui.utils.skill_files import SkillFile, SkillFileOperation, skill_content_page, skill_overview
@@ -359,6 +361,8 @@ async def generate_image(
         )
 
         if image_urls:
+            if not await Config.get('images.edit.enable'):
+                return JSONCodec.dumps({'error': 'Image editing is disabled'})
             resolved_images = []
             for url in image_urls:
                 if (url.startswith('/') or ntpath.isabs(url)) and not url.startswith('/api/v1/files/'):
@@ -374,6 +378,8 @@ async def generate_image(
                 user=user,
             )
         else:
+            if not await Config.get('image_generation.enable'):
+                return JSONCodec.dumps({'error': 'Image generation is disabled'})
             images = await image_generations(
                 request=__request__,
                 form_data=CreateImageForm(prompt=prompt, size=size, model=model),
@@ -1178,6 +1184,7 @@ async def search_notes(
         return JSONCodec.dumps({'error': 'User context not available'})
 
     try:
+        query = query[:500]
         user_id = __user__.get('id')
         user_group_ids = [group.id for group in await Groups.get_groups_by_member_id(user_id, include_inherited=True)]
 
@@ -1209,7 +1216,7 @@ async def search_notes(
                 content_lower = md_content.lower()
 
                 # Find the first matching word to center the snippet around.
-                search_words = query.lower().split()
+                search_words = limit_search_terms(query.lower().split())
                 match_pos = -1
                 match_len = len(query)
                 for word in search_words:
@@ -1700,10 +1707,10 @@ async def manage_canvas(
     __event_call__: callable = None,
 ) -> str | dict:
     """
-    View, screenshot, create, update or delete a canvas: a shared whiteboard of nodes (boxes, sticky notes, groups, images, drawings) and edges (arrows) that people edit live.
+    View, screenshot, create, update or delete a canvas: a shared whiteboard of nodes (boxes, sticky notes, groups, images, files, drawings, live HTML pages, artifacts) and edges (arrows) that people edit live.
 
     When the user says "this" or "here", or asks about something on the canvas, view it before you answer: they may have drawn on it or selected something since you last looked.
-    view returns every node and edge, what people changed since you last viewed it in this chat (who, and each changed field), and the ids the user has selected, so "change this" means the selection. Drawings and lines are described by what they touch, and on an image by which part of it they mark. It also returns people's comments, each with its replies and the id of the node it is on (or the x and y it is at).
+    view returns every node and edge, what people changed since you last viewed it in this chat (who, and each changed field), and the ids the user has selected, so "change this" means the selection. Drawings and lines are described by what they touch, and on an image by which part of it they mark. It also returns people's comments, each with its replies and the id of the node it is on (or the x and y it is at). An HTML node's own html comes only when its id is in ids.
     screenshot returns a picture of the whole canvas, or a close look at the area of the elements in ids. Use it to check how your changes look, to see images, or to read handwriting and sketches. It is exact while the canvas is open in the user's browser, and drawn from the saved canvas otherwise.
     create makes a new canvas from title and optional operations. In a saved chat inside a folder, it goes in that folder and everyone who can open the folder can see it, unless folder is false; otherwise it is private. update applies operations to an existing canvas. delete removes it.
     Operations apply all or none, in order, and the result says what each one did. Ids are short strings; give your own (like "auth") to refer to them later in the same request.
@@ -1713,11 +1720,14 @@ async def manage_canvas(
     - {"action": "draw", "around": "auth", "color": "1"}: circle a node by hand, to point it out
     - {"action": "draw", "path": "M0 40 C20 0 60 0 80 40 M20 60 L60 60", "x": 300, "y": 0}: draw freehand with a pen that follows SVG path data, moved to x and y. Use it for sketches and marks, not for diagrams. Put one color's strokes in one path, and everything you want to move as one thing. With "on": "photo", the path is measured from that node's top left corner and the drawing stays on it. Optional: color, strokeWidth (default 2), tool ("pen" or "highlighter"), id
     - {"action": "add_node", "node": {"id": "photo", "type": "file", "file": "/api/v1/files/.../content", "width": 400}}: place an image by its URL, such as one from generate_image or an attached image. It keeps its proportions; leave out width for its full size
+    - {"action": "add_node", "node": {"id": "bracket", "type": "file", "file": "/home/user/bracket.glb"}}: place any file by its URL or its absolute path on the selected machine, shown in a preview people can use: 3D models (GLB, STL, OBJ, PLY), PDF, Word, Excel, PowerPoint, CSV, Markdown, notebooks, code, video, audio. A file from a machine stays linked: while its owner has the canvas open, saving over the file there updates it here, so edit or export to the same path instead of adding it again. To update it yourself, give file again. Use formats people can view here: export STEP and other CAD files as GLB or STL
+    - {"action": "add_node", "node": {"id": "tip", "type": "html", "label": "Tip calculator", "html": "<style>...</style><label>Bill <input id=bill></label><script>...</script>", "width": 360}}: draw a live, working page right on the canvas, with no artifact. Use it for what boxes can't show: interface mockups, charts, calculators, animations, games. Write one self-contained fragment with inline CSS and classic inline scripts, at most 256 KiB: it has no network, outside files or storage, and images must be data URIs or SVG. new Chart(...) loads Chart.js by itself; put its canvas in a .chart-container. Text, buttons, inputs and tables are already styled, and --owui-background, --owui-surface, --owui-text, --owui-muted, --owui-border and --owui-accent follow light and dark. Leave out height to fit the page. #visualization-root{padding:0} makes it edge to edge. To change it, update its html with the whole new page
+    - {"action": "add_node", "node": {"type": "ref", "ref": {"type": "artifact", "id": "..."}, "width": 640, "height": 480}}: show an existing artifact live
     - {"action": "update", "id": "auth", "changes": {"color": "1", "text": "Auth (slow)"}}: a field set to null is removed
     - {"action": "remove", "ids": ["auth"]}: removing a node removes its edges
     - {"action": "clear"}
     - {"action": "layout", "ids": ["auth", "db"], "direction": "TB"}: lay boxes out again automatically, top to bottom (TB) or left to right (LR); leave out ids for the whole canvas. Use this to tidy a canvas instead of setting x and y yourself.
-    Node fields: type (text, group, ref, file, point; default text; a point is an arrow's free end and needs x and y), text, shape (rectangle, ellipse, pill, diamond, hexagon, parallelogram, cylinder for data stores, speech, cloud, person, sticky, none), color ("1" red, "2" orange, "3" yellow, "4" green, "5" cyan, "6" purple, or a hex color like "#1e90ff"), label (groups and images), ref ({"type": "task" | "note" | "chat" | "user", "id": ...} on type ref, shown with its live state).
+    Node fields: type (text, group, ref, file, html, point; default text; a point is an arrow's free end and needs x and y), text, shape (rectangle, ellipse, pill, diamond, hexagon, parallelogram, cylinder for data stores, speech, cloud, person, sticky, none), color ("1" red, "2" orange, "3" yellow, "4" green, "5" cyan, "6" purple, or a hex color like "#1e90ff"), label (groups, files and HTML), ref ({"type": "task" | "note" | "chat" | "user" | "artifact", "id": ...} on type ref, shown with its live state).
     Leave out x, y, width and height: nodes fit their text, and nodes without a place are laid out as soon as they are saved (refined to their text once the canvas is open). Give x and y only to place a node by other nodes; a node shown as laid_out is already being placed, so leave it, and use the layout action rather than moving nodes to tidy or space them.
     Edge fields: fromNode, toNode, label, color, dashed, fromEnd and toEnd ("none" or "arrow"; toEnd defaults to an arrow), fromSide and toSide (top, right, bottom, left; chosen for you when left out).
 
@@ -1725,7 +1735,7 @@ async def manage_canvas(
     :param id: The canvas id from an attached canvas, search_canvases or create. Not for create.
     :param title: The canvas title: required for create, renames on update
     :param operations: Element operations for create or update
-    :param ids: For screenshot: show only the area these elements take up, close up
+    :param ids: For screenshot: show only the area these elements take up, close up. For view: also return the html of these HTML nodes
     :param folder: For create: false keeps it out of the chat's folder, though people who can open the folder can still read this chat
     :param open: Open the canvas beside the chat. Create and update open it unless this is false; view opens it only when true
     :return: JSON with the canvas, or what was applied; an image for screenshot
@@ -1787,7 +1797,7 @@ async def manage_canvas(
             if open:
                 await open_beside_chat(canvas.id)
             view_key = (__metadata__ or {}).get('chat_id') or f'user:{user.id}'
-            return JSONCodec.dumps(await view_canvas(canvas, user, view_key), ensure_ascii=False)
+            return JSONCodec.dumps(await view_canvas(canvas, user, view_key, ids), ensure_ascii=False)
 
         if method == 'screenshot':
             data = await read_canvas_data(canvas)
@@ -1819,6 +1829,11 @@ async def manage_canvas(
                     ' Boxes that view shows as laid_out are only placed roughly: opening the canvas fits them to '
                     'their text and lays them out, so do not fix their size or spacing.'
                 )
+            if any(
+                node['type'] == 'html' or node.get('name') or (node.get('ref') or {}).get('type') == 'artifact'
+                for node in nodes.values()
+            ):
+                note += ' HTML nodes, artifacts and file previews are plain boxes here: they only show in an open canvas.'
             return {'image': image, 'note': note}
 
         if method == 'delete':
@@ -1901,7 +1916,7 @@ async def manage_artifact(
     method: Literal['view', 'create', 'update', 'delete'],
     id: Optional[str] = None,
     title: Optional[str] = None,
-    operations: Optional[list[dict]] = None,
+    operations: Optional[list[ArtifactOperation]] = None,
     tools: Optional[list[str]] = None,
     state: Optional[dict] = None,
     path: Optional[str] = None,
@@ -2119,6 +2134,7 @@ async def search_chats(
         return JSONCodec.dumps({'error': 'User context not available'})
 
     try:
+        query = query[:500]
         user_id = __user__.get('id')
 
         where = await get_chat_search_condition(UserModel(**__user__), getattr(__request__.state, 'metadata', None))
@@ -2340,6 +2356,9 @@ async def send_message(
 
     try:
         settings = await build_tool_approval_resume_payload(chat_id, chat.current_message_id, chat=chat)
+        reply = chat.chat['history']['messages'][chat.current_message_id]
+        if (reply.get('user_id') or chat.user_id) != user.id:
+            settings['skill_ids'] = None
         defaults = await _resolve_model_defaults(__request__.app, settings['model'])
         ui = ((await Users.get_user_by_id(user.id)).settings or UserSettings()).ui or {}
         settings['params'] = {**(ui.get('params') or {}), **(chat.chat.get('params') or {})}
@@ -3767,7 +3786,7 @@ async def query_knowledge_files(
 
         elif knowledge_ids:
             # User specified specific KBs
-            for knowledge_id in knowledge_ids:
+            for knowledge_id in dict.fromkeys(knowledge_ids):
                 knowledge = await Knowledges.get_knowledge_by_id(knowledge_id)
                 if knowledge and (
                     user_role == 'admin'
@@ -4250,7 +4269,7 @@ async def create_skill(
                 id=id,
                 name=name,
                 content=content,
-                description=str(frontmatter(content).get('description', '')),
+                description=(await asyncio.to_thread(frontmatter, content)).get('description', ''),
                 files=[{'path': 'SKILL.md', 'content': content}, *(files or [])],
                 commit_message=commit_message,
                 access_grants=[],
@@ -4359,7 +4378,7 @@ async def search_tools(
         return JSONCodec.dumps(
             {'tools': [], 'message': 'No matching tools found. Try different keywords or the exact tool name.'}
         )
-    return JSONCodec.dumps({'tools': [candidates[name] for name in matches]})
+    return JSONCodec.dumps({'tools': [candidates[name] for name in matches]}, ensure_ascii=False)
 
 
 # To-do tools
@@ -4844,6 +4863,7 @@ async def manage_automation(
             localize_rrule,
             validate_rrule,
         )
+        from open_webui.utils.recurrence import evaluate_recurrence
 
         user_id = __user__.get('id')
         user = await Users.get_user_by_id(user_id)
@@ -4888,6 +4908,7 @@ async def manage_automation(
         if method == 'delete':
             await AutomationRuns.delete_by_automation(id)
             await Automations.delete(id)
+            await refresh_access()
             return JSONCodec.dumps(
                 {'status': 'success', 'message': f'Automation "{saved.name}" deleted'}, ensure_ascii=False
             )
@@ -4907,8 +4928,8 @@ async def manage_automation(
         if automation.triggers is not None:
             new_triggers = [t.model_dump() for t in automation.triggers]
             for trigger in new_triggers:
-                trigger['rrule'] = localize_rrule(trigger['rrule'], user.timezone)
                 try:
+                    trigger['rrule'] = await evaluate_recurrence(localize_rrule, trigger['rrule'], user.timezone)
                     await validate_rrule(trigger['rrule'], tz=user.timezone)
                 except ValueError as e:
                     return JSONCodec.dumps({'error': f'Invalid schedule: {e}'})
@@ -4989,6 +5010,8 @@ async def manage_automation(
         updated = saved
         if automation.model_fields_set - {'is_active'}:
             updated = await Automations.update_by_id(id, form, next_run)
+            if saved.folder_id != updated.folder_id:
+                await refresh_access()
             if chat_id:
                 # A save keeps the chat the runner last used; point it at the one this was asked from.
                 await Automations.set_target_ref(id, 'chat_id', chat_id)

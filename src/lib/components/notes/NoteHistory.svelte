@@ -56,7 +56,7 @@
 	<div class="flex h-[min(36rem,80dvh)] flex-col p-1">
 		<div class="flex items-center justify-between px-3 pt-2 pb-3">
 			<div class="min-w-0">
-				<div class="text-sm">{$i18n.t('Version history')}</div>
+				<h2 class="text-sm">{$i18n.t('Version history')}</h2>
 				<div class="truncate text-xs text-base-500">{pageTitle}</div>
 			</div>
 			{#if editable && selected}
@@ -79,6 +79,7 @@
 					{#each entries as entry}
 						<li>
 							<button
+								aria-current={selected?.id === entry.id ? 'true' : undefined}
 								class="w-full rounded-lg px-3 py-1.5 text-start text-xs transition {selected?.id ===
 								entry.id
 									? 'bg-base-1000/[0.05] text-base-900 dark:bg-base-0/[0.06] dark:text-base-100'

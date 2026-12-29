@@ -20,7 +20,12 @@ from open_webui.env import (
     AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER,
 )
 from open_webui.models.config import Config
-from open_webui.retrieval.web.utils import assert_identity_encoding, get_ssrf_safe_session, validate_url
+from open_webui.retrieval.web.utils import (
+    assert_identity_encoding,
+    get_ssrf_safe_session,
+    get_text_encoding,
+    validate_url,
+)
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.plugin import extract_frontmatter
 from pydantic import BaseModel, Field, create_model
@@ -157,6 +162,8 @@ def _model(node: ast.ClassDef) -> type[BaseModel]:
     for statement in node.body:
         if isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name):
             name = statement.target.id
+            if name.startswith('__'):
+                continue
             annotation = _annotation(statement.annotation)
             default = _value(statement.value, f'{node.name}.{name}') if statement.value else ...
             fields[name] = (Any if annotation is inspect.Parameter.empty else annotation, default)
@@ -324,7 +331,7 @@ async def http_request(
                 body.extend(chunk)
                 if max_size_mb and len(body) > max_size_mb * 1024 * 1024:
                     raise ValueError(f'Response is larger than {max_size_mb} MB')
-            text = body.decode(response.charset or 'utf-8', errors='replace')
+            text = body.decode(get_text_encoding(response.charset or 'utf-8'), errors='replace')
             try:
                 parsed = JSONCodec.loads(text)
             except ValueError:

@@ -64,9 +64,9 @@
 	{#if model}
 		<div class="flex justify-between dark:text-base-300 px-4 pt-3 pb-1">
 			<Tooltip content={`${model.name} (${model.id})`} placement="top-start">
-				<div class="text-sm font-medium self-center line-clamp-1">
+				<h2 class="text-sm font-medium self-center line-clamp-1">
 					{model.name}
-				</div>
+				</h2>
 			</Tooltip>
 			<button
 				class="self-center rounded-lg py-1 text-base-500 transition hover:text-base-700 dark:text-base-400 dark:hover:text-base-200 px-0"
@@ -89,6 +89,7 @@
 						{#each TIME_RANGES as range}
 							<button
 								type="button"
+								aria-pressed={selectedRange === range.key}
 								class="rounded-lg transition-all duration-200 px-2.5 py-0.5 text-xs font-normal {selectedRange ===
 								range.key
 									? 'bg-base-0 text-base-900 shadow-sm dark:bg-base-700 dark:text-base-0'

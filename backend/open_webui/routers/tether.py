@@ -38,7 +38,10 @@ async def connect(ws: WebSocket):
     connection = None
     watcher = None
     try:
-        hello = json.loads(await asyncio.wait_for(ws.receive_text(), 10))
+        raw = await asyncio.wait_for(ws.receive_text(), 10)
+        if len(raw) > CHUNK:
+            raise ValueError('Invalid Tether message')
+        hello = json.loads(raw)
         if hello.get('type') != 'hello' or hello.get('version') not in (1, 2):
             raise ValueError('Unsupported Tether handshake')
         window = hello.get('window', 256 * 1024)
@@ -81,6 +84,7 @@ async def connect(ws: WebSocket):
         )
         connection = Connection(ws, presence)
         key = hub.key(user.id, connection_id)
+        presences_key = hub.presences_key(user.id)
         record = json.dumps(presence)
         # A reconnect replaces the previous connection, including on another worker.
         for old in list(hub.connections.values()):
@@ -92,7 +96,15 @@ async def connect(ws: WebSocket):
         hub.connections[presence['connection']] = connection
         presence_lock = asyncio.Lock()
         if hub.redis:
-            await hub.redis.set(key, record, ex=60)
+            await hub.redis.eval(
+                "redis.call('set', KEYS[1], ARGV[1], 'EX', 60); "
+                "redis.call('sadd', KEYS[2], ARGV[2]); redis.call('expire', KEYS[2], 60)",
+                2,
+                key,
+                presences_key,
+                record,
+                connection_id,
+            )
         await changed(user.id)
 
         async def watch():
@@ -105,9 +117,12 @@ async def connect(ws: WebSocket):
                 async with presence_lock:
                     if hub.redis:
                         refreshed = await hub.redis.eval(
-                            "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('expire', KEYS[1], 60) else return 0 end",
-                            1,
+                            "if redis.call('get', KEYS[1]) == ARGV[1] then "
+                            "redis.call('expire', KEYS[1], 60); redis.call('expire', KEYS[2], 60); "
+                            'return 1 else return 0 end',
+                            2,
                             key,
+                            presences_key,
                             record,
                         )
                         if not refreshed:
@@ -130,6 +145,8 @@ async def connect(ws: WebSocket):
                 header, data = decode(message['bytes'])
                 await hub.returned(connection, header, data)
             elif message.get('text') is not None:
+                if len(message['text']) > CHUNK:
+                    raise ValueError('Invalid Tether message')
                 update = json.loads(message['text'])
                 if update.get('type') == 'services':
                     services = get_services(update.get('services'))
@@ -143,9 +160,12 @@ async def connect(ws: WebSocket):
                         )
                         if hub.redis:
                             replaced = await hub.redis.eval(
-                                "if redis.call('get', KEYS[1]) == ARGV[1] then redis.call('set', KEYS[1], ARGV[2], 'EX', 60); return 1 else return 0 end",
-                                1,
+                                "if redis.call('get', KEYS[1]) == ARGV[1] then "
+                                "redis.call('set', KEYS[1], ARGV[2], 'EX', 60); redis.call('expire', KEYS[2], 60); "
+                                'return 1 else return 0 end',
+                                2,
                                 key,
+                                presences_key,
                                 record,
                                 updated_record,
                             )
@@ -182,10 +202,13 @@ async def connect(ws: WebSocket):
             if hub.redis:
                 with suppress(Exception):
                     await hub.redis.eval(
-                        "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
-                        1,
+                        "if redis.call('get', KEYS[1]) == ARGV[1] then "
+                        "redis.call('del', KEYS[1]); redis.call('srem', KEYS[2], ARGV[2]) end",
+                        2,
                         key,
+                        presences_key,
                         record,
+                        connection_id,
                     )
             await changed(connection.presence['user'])
             for stream_id, worker in list(connection.routes.items()):

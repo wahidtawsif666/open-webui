@@ -247,7 +247,7 @@
 		<div class=" pb-2">
 			<div class="flex items-start justify-between">
 				<div>
-					<div class="text-sm font-medium dark:text-base-100">
+					<h2 class="text-sm font-medium dark:text-base-100">
 						<a
 							href={item?.type === 'file'
 								? item?.url?.startsWith('http')
@@ -262,7 +262,7 @@
 						>
 							{item?.name ?? 'File'}
 						</a>
-					</div>
+					</h2>
 				</div>
 
 				<div>
@@ -353,11 +353,26 @@
 					</div>
 				{/if}
 
+				<div class="sr-only" aria-live="polite" aria-atomic="true">
+					{selectedTab !== 'preview'
+						? ''
+						: isExcel && excelError
+							? $i18n.t('Failed to load Excel/CSV file. Please try downloading it instead.')
+							: isDocx && docxError
+								? $i18n.t('Failed to load DOCX file. Please try downloading it instead.')
+								: isPptx && pptxError
+									? $i18n.t('Failed to load PPTX file. Please try downloading it instead.')
+									: ''}
+				</div>
 				{#if isAudio || isPDF || isExcel || isCode || isMarkdown || isDocx || isPptx}
 					<div
+						role="tablist"
+						aria-label={item?.name}
 						class="flex mb-2.5 scrollbar-none overflow-x-auto w-full border-b border-base-50 dark:border-base-850/30 text-center text-sm font-normal bg-transparent dark:text-base-200"
 					>
 						<button
+							role="tab"
+							aria-selected={selectedTab === ''}
 							class="min-w-fit py-1.5 px-4 border-b {selectedTab === ''
 								? ' '
 								: ' border-transparent text-base-300 dark:text-base-600 hover:text-base-700 dark:hover:text-base-0'} transition"
@@ -368,6 +383,8 @@
 						>
 
 						<button
+							role="tab"
+							aria-selected={selectedTab === 'preview'}
 							class="min-w-fit py-1.5 px-4 border-b {selectedTab === 'preview'
 								? ' '
 								: ' border-transparent text-base-300 dark:text-base-600 hover:text-base-700 dark:hover:text-base-0'} transition"

@@ -18,6 +18,7 @@
 
 	export let title = '';
 	export let message = '';
+	export let markdown = false;
 
 	export let cancelLabel: string | undefined = undefined;
 	export let confirmLabel: string | undefined = undefined;
@@ -42,6 +43,7 @@
 
 	let backdropClick = false;
 	let modalElement = null;
+	let dialogElement: HTMLElement;
 	let mounted = false;
 
 	let focusTrap: FocusTrap.FocusTrap | null = null;
@@ -51,14 +53,18 @@
 		if (
 			event.target instanceof HTMLElement &&
 			!modalElement?.contains(event.target) &&
-			!event.target.closest('[role="menu"], [role="listbox"]')
+			!event.target.closest('[role="menu"], [role="listbox"], [data-dropdown]')
 		) {
 			returnFocusTarget = event.target;
 		}
 	};
 
-	const getReturnFocus = (previous: HTMLElement | SVGElement) =>
-		previous.isConnected ? previous : (returnFocusTarget ?? previous);
+	const getReturnFocus = (previous: HTMLElement | SVGElement) => {
+		const target = previous.isConnected ? previous : (returnFocusTarget ?? previous);
+		return get(mobile) && target.matches('input, textarea, [contenteditable="true"]')
+			? false
+			: target;
+	};
 
 	let previousOverflow: string | null = null;
 	const restoreOverflow = () => {
@@ -95,6 +101,9 @@
 	};
 
 	const confirmHandler = async () => {
+		// A fullscreen embed hides the dialog, but keys still reach it.
+		if (document.fullscreenElement?.matches('iframe')) return;
+
 		show = false;
 		await tick();
 		await onConfirm();
@@ -116,9 +125,11 @@
 			returnFocusTarget = null;
 			const isMobile = get(mobile);
 			focusTrap = FocusTrap.createFocusTrap(modalElement, {
-				returnFocusOnDeactivate: !isMobile,
-				initialFocus: isMobile ? modalElement : undefined,
-				setReturnFocus: getReturnFocus
+				initialFocus: isMobile ? dialogElement : undefined,
+				setReturnFocus: getReturnFocus,
+				// The call window stays usable above the dialog.
+				allowOutsideClick: (e) =>
+					e.target instanceof Element && e.target.closest('#call-panel, [data-dropdown]') !== null
 			});
 			focusTrap.activate();
 
@@ -172,6 +183,7 @@
 		}}
 	>
 		<div
+			bind:this={dialogElement}
 			role="dialog"
 			aria-modal="true"
 			aria-label={title !== '' ? title : $i18n.t('Confirm your action')}
@@ -183,21 +195,25 @@
 			}}
 		>
 			<div class="px-5 py-5 flex flex-col">
-				<div class="text-sm font-medium dark:text-base-200 mb-2.5">
+				<h2 class="text-sm font-medium dark:text-base-200 mb-2.5">
 					{#if title !== ''}
 						{title}
 					{:else}
 						{$i18n.t('Confirm your action')}
 					{/if}
-				</div>
+				</h2>
 
 				<slot>
 					<div class=" text-sm text-base-500 flex-1">
-						{#if message !== ''}
-							{@const html = DOMPurify.sanitize(marked.parse(message, { async: false }))}
-							{@html html}
-						{:else}
+						{#if message === ''}
 							{$i18n.t('This action cannot be undone. Do you wish to continue?')}
+						{:else if markdown}
+							{@html DOMPurify.sanitize(marked.parse(message, { async: false }), {
+								FORBID_TAGS: ['style', 'form'],
+								FORBID_ATTR: ['style', 'class']
+							})}
+						{:else}
+							{message}
 						{/if}
 
 						{#if input}
@@ -216,6 +232,7 @@
 								</div>
 							{:else if inputType === 'select' && inputOptions.length}
 								<NativeSelect
+									ariaLabel={inputPlaceholder ? inputPlaceholder : $i18n.t('Select an option')}
 									className="w-full mt-2 rounded-lg py-2 px-4 text-sm dark:text-base-300 dark:bg-base-900 outline-hidden"
 									bind:value={_inputValue}
 									options={inputOptions}
@@ -243,6 +260,7 @@
 							primaryAction
 								? 'bg-base-900 text-base-0 hover:bg-base-1000 dark:bg-base-100 dark:text-base-900 dark:hover:bg-base-0'
 								: 'bg-base-100 hover:bg-base-100/70 text-base-800 dark:bg-base-850 dark:hover:bg-base-850/60 dark:text-base-0'}"
+							class:confirm={action === 'confirm'}
 							on:click={action === 'confirm' ? confirmHandler : cancelHandler}
 							type="button"
 						>
@@ -258,18 +276,15 @@
 {/if}
 
 <style>
-	.modal-content {
-		animation: scaleUp 0.1s ease-out forwards;
+	/* Rapid clicks meant for an embed must not confirm a dialog that just appeared. */
+	.confirm {
+		animation: ignore-clicks 500ms;
 	}
 
-	@keyframes scaleUp {
-		from {
-			transform: scale(0.985);
-			opacity: 0;
-		}
+	@keyframes ignore-clicks {
+		from,
 		to {
-			transform: scale(1);
-			opacity: 1;
+			pointer-events: none;
 		}
 	}
 </style>

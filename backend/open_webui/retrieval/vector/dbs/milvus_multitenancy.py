@@ -23,6 +23,7 @@ from open_webui.retrieval.vector.dbs.milvus import (
     BM25_STAGING_SUFFIX,
     _add_bm25_fields,
     _backfill_bm25_collections,
+    _escape_milvus_string,
     _has_bm25_field,
     _metadata_exprs,
     _supports_bm25,
@@ -65,12 +66,6 @@ def _validate_metadata_key(key: str) -> str:
     if not isinstance(key, str) or not _SAFE_METADATA_KEY_RE.match(key):
         raise ValueError(f'Invalid Milvus metadata filter key: {key!r}')
     return key
-
-
-def _escape_milvus_string(value: str) -> str:
-    if not isinstance(value, str):
-        raise TypeError(f'Expected str for Milvus expression value, got {type(value).__name__}')
-    return value.replace('\\', '\\\\').replace("'", "\\'")
 
 
 class MilvusClient(VectorDBBase):
@@ -285,7 +280,7 @@ class MilvusClient(VectorDBBase):
                 batch_ids.append(entity.get('id'))
                 batch_docs.append(entity.get('text'))
                 batch_metadatas.append(entity.get('metadata'))
-                batch_dists.append(hit.get('distance'))
+                batch_dists.append((hit.get('distance') + 1.0) / 2.0)
             ids.append(batch_ids)
             documents.append(batch_docs)
             metadatas.append(batch_metadatas)

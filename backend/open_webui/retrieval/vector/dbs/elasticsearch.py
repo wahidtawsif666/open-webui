@@ -131,7 +131,7 @@ class ElasticsearchClient(VectorDBBase):
                         'similarity': 'cosine',
                     },
                     'text': {'type': 'text'},
-                    'metadata': {'type': 'object'},
+                    'metadata': {'type': 'flattened'},
                 },
             }
         }
@@ -196,7 +196,7 @@ class ElasticsearchClient(VectorDBBase):
                 'script_score': {
                     'query': {'bool': {'filter': filters}},
                     'script': {
-                        'source': "cosineSimilarity(params.vector, 'vector') + 1.0",
+                        'source': "(cosineSimilarity(params.vector, 'vector') + 1.0) / 2.0",
                         'params': {'vector': vectors[0]},  # Assuming single query vector
                     },
                 }

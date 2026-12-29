@@ -20,6 +20,7 @@
 	import Plus from '$lib/components/icons/Plus.svelte';
 	import Check from '$lib/components/icons/Check.svelte';
 	import StatusIcon from './FolderStatusIcon.svelte';
+	import { withListFocus } from '$lib/utils/listFocus';
 
 	const i18n = getContext<typeof import('$lib/i18n').default>('i18n');
 	// Dynamic keys for i18next-parser.
@@ -130,7 +131,7 @@
 <Modal size="sm" bind:show ariaLabel={$i18n.t('Statuses')}>
 	<div class="px-4 pt-3 pb-4 dark:text-base-200">
 		<div class="flex items-center justify-between pb-2 dark:text-base-300">
-			<div class="text-sm">{$i18n.t('Statuses')}</div>
+			<h2 class="text-sm">{$i18n.t('Statuses')}</h2>
 			<button
 				aria-label={$i18n.t('Close')}
 				class="rounded-lg py-1 text-base-500 transition hover:text-base-700 dark:text-base-400 dark:hover:text-base-200"
@@ -283,8 +284,11 @@
 								type="button"
 								class="rounded-lg p-1 text-base-400 opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100 hover:text-base-700 dark:hover:text-base-200"
 								aria-label={$i18n.t('Delete status')}
-								on:click={() => (draft = draft.filter((entry) => entry.id !== item.id))}
-								><XMark className="size-3.5" /></button
+								data-focus-row={item.id}
+								on:click={() =>
+									withListFocus(list, item, () => {
+										draft = draft.filter((entry) => entry.id !== item.id);
+									})}><XMark className="size-3.5" /></button
 							>
 						{/if}
 					</div>
@@ -293,6 +297,7 @@
 				<button
 					type="button"
 					class="flex h-8 w-full items-center gap-2 rounded-lg px-1 text-sm text-base-500 transition hover:text-base-800 dark:text-base-400 dark:hover:text-base-200"
+					data-focus-fallback
 					on:click={add}
 				>
 					<span class="w-3 shrink-0"></span>

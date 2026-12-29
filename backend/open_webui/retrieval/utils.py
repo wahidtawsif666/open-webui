@@ -11,6 +11,7 @@ from urllib.parse import quote
 
 import aiohttp
 import numpy as np
+import regex
 import requests
 import tiktoken
 from fastapi import HTTPException
@@ -303,9 +304,11 @@ def _bm25_search(
         for idx, meta in enumerate(collection_result.metadatas[0])
     ]
     bm25_texts = get_enriched_texts(collection_result) if enable_enriched_texts else original_texts
-    scores = bm25_scores([text.split() for text in bm25_texts], query.split())
+    # regex's \w keeps combining marks attached, unlike re's.
+    corpus = [regex.findall(r'\w+', text.casefold()) for text in bm25_texts]
+    scores = bm25_scores(corpus, regex.findall(r'\w+', query.casefold()))
     ranked = sorted(range(len(bm25_texts)), key=scores.__getitem__, reverse=True)[:k]
-    return [Document(page_content=bm25_texts[idx], metadata=metadatas[idx]) for idx in ranked]
+    return [Document(page_content=original_texts[idx], metadata=metadatas[idx]) for idx in ranked]
 
 
 async def _vector_search(collection_name: str, query: str, embedding_function: Any, k: int) -> list[Document]:
@@ -431,7 +434,7 @@ async def query_doc_with_native_hybrid_search(
     hybrid_bm25_weight: float,
 ) -> Optional[dict]:
     try:
-        if not _supports_native_hybrid_search():
+        if not await asyncio.to_thread(_supports_native_hybrid_search):
             return None
 
         query_vectors = []
@@ -478,6 +481,8 @@ async def query_doc_with_native_hybrid_search(
             'documents': [documents],
             'metadatas': [metadatas],
         }
+    except HTTPException:
+        raise
     except Exception as e:
         log.debug('Native hybrid search failed for %s, falling back to legacy hybrid search: %s', collection_name, e)
         return None
@@ -669,6 +674,7 @@ async def query_collection(
     k: int,
     user: UserModel | None = None,
 ) -> dict:
+    collection_names = list(dict.fromkeys(collection_names))
     config = await Config.get_many(
         'rag.enable_hybrid_search',
         'rag.embedding_query_prefix',
@@ -692,6 +698,8 @@ async def query_collection(
                 hybrid_bm25_weight=config.get('rag.hybrid_bm25_weight'),
                 enable_enriched_texts=config.get('rag.enable_hybrid_search_enriched_texts'),
             )
+        except HTTPException:
+            raise
         except Exception as e:
             log.debug('Hybrid search failed, falling back to vector search: %s', e)
 
@@ -710,6 +718,8 @@ async def query_collection(
                 if result is not None:
                     return result.model_dump(), None, collection_name
             return None, None, collection_name
+        except HTTPException:
+            raise
         except Exception as e:
             return None, e, collection_name
 
@@ -761,6 +771,7 @@ async def query_collection_with_hybrid_search(
     hybrid_bm25_weight: float,
     enable_enriched_texts: bool = False,
 ) -> dict:
+    collection_names = list(dict.fromkeys(collection_names))
     results = []
     last_error = None
     failed_collection_names = set()
@@ -795,6 +806,8 @@ async def query_collection_with_hybrid_search(
     async def _fetch_collection(name: str):
         try:
             return name, await ASYNC_VECTOR_DB_CLIENT.get(collection_name=name)
+        except HTTPException:
+            raise
         except Exception as e:
             log.exception(f'Failed to fetch collection {name}: {e}')
             failed_collection_names.add(name)
@@ -1342,7 +1355,7 @@ _SAFE_COLLECTION_NAME_RE = re.compile(r'^[A-Za-z0-9_-]{1,255}$')
 
 
 def _is_safe_collection_name(name: str) -> bool:
-    return isinstance(name, str) and bool(_SAFE_COLLECTION_NAME_RE.match(name))
+    return isinstance(name, str) and bool(_SAFE_COLLECTION_NAME_RE.fullmatch(name))
 
 
 def resolve_collection_names(collection_name: str) -> set[str]:
@@ -1617,8 +1630,9 @@ async def get_sources_from_items(
                     message_list = get_message_list(messages_map, message_id)
                     message_history = '\n'.join(
                         [
-                            f'#### {m.get("role", "user").capitalize()}\n{get_content_from_message(m) or ""}\n'
-                            for m in message_list
+                            f'#### {role.capitalize()}\n{get_content_from_message(message) or ""}\n'
+                            for message in message_list
+                            if (role := message.get('role'))
                         ]
                     )
 

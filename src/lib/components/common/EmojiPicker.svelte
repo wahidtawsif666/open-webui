@@ -161,6 +161,8 @@
 </script>
 
 <Dropdown
+	role="dialog"
+	ariaLabel={$i18n.t('Emoji')}
 	bind:show
 	{align}
 	{side}
@@ -198,7 +200,11 @@
 			</div>
 
 			<!-- Virtualized Emoji List -->
-			<div class="w-full flex justify-start h-96 overflow-y-auto px-2.5 pb-2.5 text-[0.8125rem]">
+			<div
+				role={emojiRows.length ? 'menu' : undefined}
+				aria-label={$i18n.t('Emoji')}
+				class="w-full flex justify-start h-96 overflow-y-auto px-2.5 pb-2.5 text-[0.8125rem]"
+			>
 				{#if emojiGroups && emojiRows.length === 0}
 					<div class="text-center text-xs text-base-500 dark:text-base-400">
 						{$i18n.t('No results')}
@@ -223,6 +229,7 @@
 												placement="top"
 											>
 												<button
+													aria-current={selected === emojiItem.shortCodes[0] ? 'true' : undefined}
 													class="p-1 rounded-lg cursor-pointer hover:bg-base-200 dark:hover:bg-base-700 transition {selected ===
 													emojiItem.shortCodes[0]
 														? 'bg-base-200 dark:bg-base-700'

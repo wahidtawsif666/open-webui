@@ -109,8 +109,8 @@
  },
  {
   "name": "av",
-  "version": "14.0.1",
-  "license": "BSD License",
+  "version": "18.1.1",
+  "license": "BSD-3-Clause",
   "url": "https://pypi.org/project/av/"
  },
  {
@@ -931,7 +931,7 @@
  },
  {
   "name": "playwright",
-  "version": "1.60.0",
+  "version": "1.66.1",
   "license": "Apache-2.0",
   "url": "https://pypi.org/project/playwright/"
  },
@@ -1074,12 +1074,6 @@
   "url": "https://pypi.org/project/pydantic-settings/"
  },
  {
-  "name": "pyee",
-  "version": "13.0.1",
-  "license": "MIT License",
-  "url": "https://pypi.org/project/pyee/"
- },
- {
   "name": "Pygments",
   "version": "2.21.0",
   "license": "BSD-2-Clause",
@@ -1147,13 +1141,13 @@
  },
  {
   "name": "python-multipart",
-  "version": "0.0.32",
+  "version": "0.0.37",
   "license": "Apache-2.0",
   "url": "https://pypi.org/project/python-multipart/"
  },
  {
   "name": "python-socketio",
-  "version": "5.16.2",
+  "version": "5.20.0",
   "license": "MIT",
   "url": "https://pypi.org/project/python-socketio/"
  },
@@ -1345,7 +1339,7 @@
  },
  {
   "name": "starlette",
-  "version": "1.10.0",
+  "version": "1.11.2",
   "license": "BSD-3-Clause",
   "url": "https://pypi.org/project/starlette/"
  },

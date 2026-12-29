@@ -32,7 +32,7 @@
 	import type Chat from './Chat.svelte';
 	import type { OpenMachinePath } from './Messages/machinePaths';
 	import { pageTabKey } from './Tabs/tabs';
-	import Page from './Tabs/Page.svelte';
+	import type Page from './Tabs/Page.svelte';
 	let pageViews: Record<string, Page> = {};
 	let pendingPageTab: {
 		href: string;
@@ -54,7 +54,6 @@
 		chatTabRequest,
 		showSidebar,
 		mobile,
-		voiceCall,
 		showEmbeds,
 		settings,
 		showFileNav,
@@ -65,15 +64,15 @@
 	} from '$lib/stores';
 
 	import { commentsRequest, resourceQuery } from '$lib/apis/comments';
-	import CommentsPanel, {
-		type CommentsRequest
-	} from '$lib/components/comments/CommentsPanel.svelte';
+	import type { CommentsRequest } from '$lib/components/comments/CommentsPanel.svelte';
 	import { navigating, page } from '$app/stores';
 
 	import {
 		createTabsState,
 		openTab,
 		openTabInSplit,
+		getTabBeside,
+		pageAttachment,
 		activateTab,
 		removeTab,
 		moveTab,
@@ -120,25 +119,18 @@
 	import CalendarIcon from '$lib/components/layout/Sidebar/icons/Calendar.svelte';
 	import CodeIcon from '$lib/components/layout/Sidebar/icons/Code.svelte';
 	import { fileIconName } from './FileNav/fileIcon';
-	import UntitledFile from './Tabs/UntitledFile.svelte';
 	import QuickOpen from './Tabs/QuickOpen.svelte';
 	import MachinePicker, { type MachineOption } from './Tabs/MachinePicker.svelte';
 	import { machineIdOf, selectMachine } from '$lib/utils/machines';
 	import { terminalIconName } from '$lib/utils/terminal';
 	import VoiceNote from './Tabs/VoiceNote.svelte';
 	import Browser from './Tabs/Browser.svelte';
-	import Desktop from './Tabs/Desktop.svelte';
 	import XTerminal from './XTerminal.svelte';
-	import CallPanel from './MessageInput/CallPanel.svelte';
 	import Drawer from '../common/Drawer.svelte';
 	import MobileSwipePanel from '../common/MobileSwipePanel.svelte';
-	import GitBar from './Tabs/GitBar.svelte';
-	import Preview from './Preview.svelte';
-	import Embeds from './Tabs/Embeds.svelte';
+	import type GitBar from './Tabs/GitBar.svelte';
 	import Database from '$lib/components/icons/Database.svelte';
-	import Knowledge from './Tabs/Knowledge.svelte';
 	import ChatTab from './Tabs/ChatTab.svelte';
-	import PyodideFileNav from './PyodideFileNav.svelte';
 	import ConfirmDialog from '../common/ConfirmDialog.svelte';
 	let stopTerminalChoice: ((stop: boolean) => void) | null = null;
 	import SplitPanel from '../icons/SplitPanel.svelte';
@@ -166,17 +158,11 @@
 	export let chatUser = null;
 	export let mainPreviews: Readable<{ type: string; content: string }[]> = readable([]);
 
-	export let bridge: import('$lib/utils/realtime').RealtimeCall | undefined = undefined;
-	export let callMode = 'current';
-	export let eventTarget = new EventTarget();
-	export let submitPrompt: Function = () => {};
 	export let onAskFile:
 		| ((instruction: string, file: import('$lib/apis/machines').FilesystemFile) => Promise<void>)
 		| null = null;
 	export let onDraftPrompt: ((text: string) => void) | null = null;
-	export let stopResponse: Function = () => {};
 	export let showMessage: Function = () => {};
-	export let files: any[] = [];
 	export let modelId: string | null = null;
 	export let systemPrompt = '';
 	export let canOpenChatTab = false;
@@ -615,6 +601,63 @@
 	> = {};
 	let dirtyFiles: Record<string, boolean> = {};
 	let fileContexts: Record<string, MachineContext | null> = {};
+	/** What `tab` shows, as a chat attachment; null when it can't be attached. */
+	const tabAttachment = (tab: Tab): Record<string, any> | null => {
+		if (tab.kind === 'page') {
+			// A page names its tab once it has loaded.
+			const item =
+				tab.href && tab.label !== $i18n.t('Loading...') ? pageAttachment(tab.href) : null;
+			return item && { ...item, name: tab.label, status: 'processed' };
+		}
+		if (tab.kind === 'chat') {
+			const main = tab.id === mainChatTabId;
+			const id = main ? (mainTabFolder || mainTabTeam ? null : chatId) : tab.chatId;
+			if (!isSavedChatId(id)) return null;
+			return {
+				type: 'chat',
+				id,
+				name: main ? mainTabTitle : tab.label,
+				collection_name: '',
+				status: 'processed'
+			};
+		}
+		const file = ['file', 'files'].includes(tab.kind) ? fileContexts[tab.id]?.file : null;
+		const machine = file && ($machines ?? []).find((item) => item.id === machineIdOf(file));
+		// Each chat has its own copy of a per-chat machine, where the file doesn't exist.
+		if (!file || !machine || machine.scope === 'chat') return null;
+		return { ...file, session_id: null };
+	};
+	/** The item in the pane beside the main chat. */
+	export let besideItem: Record<string, any> | null = null;
+	let besideItems: Record<string, Record<string, any> | null> = {};
+	const updateBesideItems = (..._dependencies: unknown[]) => {
+		const itemBeside = (id: string) => {
+			const tab = fullWidth && viewReady ? getTabBeside(tabs, id) : undefined;
+			return tab ? tabAttachment(tab) : null;
+		};
+		besideItem = itemBeside(mainChatTabId);
+		besideItems = Object.fromEntries(
+			tabs.tabs
+				.filter((tab) => tab.kind === 'chat' && tab.id !== mainChatTabId && !tab.chatId)
+				.map((tab) => [tab.id, itemBeside(tab.id)])
+		);
+	};
+	$: updateBesideItems(
+		tabs,
+		fullWidth,
+		viewReady,
+		fileContexts,
+		$machines,
+		chatId,
+		mainTabFolder,
+		mainTabTeam,
+		mainTabTitle
+	);
+	/** Saves pending edits of the page beside `id`, so the chat reads what is on screen. */
+	export const saveBeside = async (id = mainChatTabId) => {
+		const tab = getTabBeside(tabs, id);
+		if (tab?.kind === 'page') await pageViews[tab.id]?.savePending();
+	};
 	let panelTarget: HTMLElement | null = null;
 	let hasExtraTabs = false;
 	let commentAnchor: { comment_id?: string } = {};
@@ -726,7 +769,6 @@
 			desktop: 'monitor',
 			preview: 'code',
 			source: 'browser',
-			voice: 'microphone',
 			comments: 'chat-bubble',
 			overview: 'grid'
 		})[kind];
@@ -1025,7 +1067,12 @@
 		)
 			void view?.browseDirectory?.(directory);
 	};
-	const openFile = (path: string, target = selectedConnection, page?: number | null) => {
+	const openFile = (
+		path: string,
+		target = selectedConnection,
+		page?: number | null,
+		inSplit = false
+	) => {
 		if (!target) return;
 		const { selector: machineId, context } = target;
 		const sourceChatId = fileChatId(target);
@@ -1036,16 +1083,19 @@
 		);
 		const id =
 			existing?.id ?? fileTabId(JSON.stringify([machineId, context.modelId, sourceChatId]), path);
-		openPanel({
-			id,
-			kind: 'file',
-			label: path.split('/').pop() || path,
-			machineId,
-			target,
-			chatId: sourceChatId,
-			path,
-			page
-		});
+		openPanel(
+			{
+				id,
+				kind: 'file',
+				label: path.split('/').pop() || path,
+				machineId,
+				target,
+				chatId: sourceChatId,
+				path,
+				page
+			},
+			inSplit
+		);
 		if (page != null) fileViews[id]?.revealPage?.(page);
 	};
 	const openGit = (machineId: string, root: string, sourceModelId = modelId) => {
@@ -1114,7 +1164,7 @@
 		openPreview(code);
 	}
 	export const openFeatureTab = (
-		kind: 'preview' | 'source' | 'voice' | 'comments' | 'chat',
+		kind: 'preview' | 'source' | 'comments' | 'chat',
 		inSplit = false,
 		draft?: ReturnType<typeof getEmbeddedDraft>
 	) => {
@@ -1509,10 +1559,6 @@
 				selectTab(id);
 				if (!(await fileViews[id].requestClose())) return;
 			}
-			if (tab.kind === 'voice') {
-				bridge?.end();
-				voiceCall.set(false);
-			}
 			if (tab.kind === 'source') showEmbeds.set(false);
 			chatView.drafts.delete(id);
 			const previousPanels = chatView.state.panels;
@@ -1780,13 +1826,10 @@
 		{ kind: 'chat', label: $i18n.t('New Chat'), available: canCreate },
 		{ kind: 'preview', label: $i18n.t('Preview'), available: showPreviewTab },
 		{ kind: 'source', label: $i18n.t('Source'), available: showSourceTab },
-		{ kind: 'voice', label: $i18n.t('Voice'), available: !!bridge && $voiceCall },
 		{ kind: 'comments', label: $i18n.t('Comments'), available: showCommentsTab }
 	];
 
-	$: newTabViews = availableViews.filter(
-		(view) => view.kind !== 'files' && view.kind !== 'voice' && view.available
-	);
+	$: newTabViews = availableViews.filter((view) => view.kind !== 'files' && view.available);
 	$: canOpenNewTab =
 		showFilesTab ||
 		supportsMachineFiles ||
@@ -1799,7 +1842,7 @@
 			const view = availableViews.find((view) => view.available);
 			if (!view) return;
 			if (view.kind === 'files') openFiles();
-			else openFeatureTab(view.kind as 'preview' | 'source' | 'voice' | 'comments' | 'chat');
+			else openFeatureTab(view.kind as 'preview' | 'source' | 'comments' | 'chat');
 		}
 		tabs = setSplitTabs(tabs, true);
 	};
@@ -1984,7 +2027,7 @@
 				.filter((view) => view.available && view.kind !== 'chat')
 				.map((view) => () => {
 					if (view.kind === 'files') openFiles();
-					else openFeatureTab(view.kind as 'preview' | 'source' | 'voice' | 'comments' | 'chat');
+					else openFeatureTab(view.kind as 'preview' | 'source' | 'comments' | 'chat');
 				}),
 			...(supportsMachineFiles ? [openNewFileTab] : []),
 			...(supportsMachine ? [openNewTerminalTab] : []),
@@ -2020,10 +2063,6 @@
 		openSource();
 		showEmbeds.set(false);
 	}
-	$: if (viewReady && $voiceCall) openFeatureTab('voice');
-	$: if (viewReady && !$voiceCall && tabs.tabs.some((tab) => tab.kind === 'voice'))
-		closeTab('voice');
-	$: if (viewReady && $showTabs === 'voice') openFeatureTab('voice');
 	$: if (viewReady && $showFileNav) {
 		const request = $showFileNav;
 		showFileNav.set(null);
@@ -2041,7 +2080,8 @@
 		openFile(
 			typeof request === 'string' ? request : request.path,
 			selectedConnection,
-			typeof request === 'string' ? null : request.page
+			typeof request === 'string' ? null : request.page,
+			true
 		);
 	}
 
@@ -2233,9 +2273,11 @@
 				activeTab.id !== mainChatTabId &&
 				$settings.showChatTitleInTab !== false)
 				? `${activeTab.label} / ${$WEBUI_NAME}`
-				: $settings.showChatTitleInTab !== false && chatId && title
-					? `${title.length > 30 ? `${title.slice(0, 30)}...` : title} / ${$WEBUI_NAME}`
-					: $WEBUI_NAME}</title
+				: mainTabTeam && activeTab?.id === mainChatTabId
+					? `${mainTabTeam.name} / ${$WEBUI_NAME}`
+					: $settings.showChatTitleInTab !== false && chatId && title
+						? `${title.length > 30 ? `${title.slice(0, 30)}...` : title} / ${$WEBUI_NAME}`
+						: $WEBUI_NAME}</title
 		>
 	{/if}
 </svelte:head>
@@ -2446,49 +2488,44 @@
 						{$i18n.t('Machine unavailable')}
 					</div>
 				{:else if tab.kind === 'page' && tab.href}
-					<Page
-						bind:this={pageViews[tab.id]}
-						bind:actions={pageTabActions[tab.id]}
-						bind:titleEditor={pageTitleEditors[tab.id]}
-						href={tab.href}
-						active={visibleTabIds.has(tab.id)}
-						onNavigate={(href, replace) => navigatePageTab(tab.id, href, !replace)}
-						onTitleChange={(label) => {
-							if (label && tabs.tabs.find((item) => item.id === tab.id)?.label !== label)
-								updateViewTab(chatView, tab.id, { label });
-						}}
-					/>
+					{#await import('./Tabs/Page.svelte') then { default: Page }}
+						<Page
+							bind:this={pageViews[tab.id]}
+							bind:actions={pageTabActions[tab.id]}
+							bind:titleEditor={pageTitleEditors[tab.id]}
+							href={tab.href}
+							active={visibleTabIds.has(tab.id)}
+							onNavigate={(href, replace) => navigatePageTab(tab.id, href, !replace)}
+							onTitleChange={(label) => {
+								if (label && tabs.tabs.find((item) => item.id === tab.id)?.label !== label)
+									updateViewTab(chatView, tab.id, { label });
+							}}
+						/>
+					{/await}
 					<!-- A page may hold a frame, which would swallow the drag. -->
 					{#if isDragging}<div class="absolute inset-0 z-10"></div>{/if}
-				{:else if tab.kind === 'voice' && bridge}
-					<CallPanel
-						{bridge}
-						bind:callMode
-						bind:files
-						{submitPrompt}
-						{stopResponse}
-						{modelId}
-						chatId={chatId ?? ''}
-						{chatStreaming}
-						{eventTarget}
-						on:close={() => closeTab(tab.id)}
-					/>
 				{:else if tab.kind === 'source'}
 					{#if tab.embed?.file?.knowledgeId}
-						<Knowledge embed={tab.embed} chatId={chatId ?? ''} />
+						{#await import('./Tabs/Knowledge.svelte') then { default: Knowledge }}
+							<Knowledge embed={tab.embed} chatId={chatId ?? ''} />
+						{/await}
 					{:else}
-						<Embeds embed={tab.embed} overlay={isDragging} />
+						{#await import('./Tabs/Embeds.svelte') then { default: Embeds }}
+							<Embeds embed={tab.embed} overlay={isDragging} />
+						{/await}
 					{/if}
 				{:else if tab.kind === 'preview'}
 					{@const source = tabs.tabs.find((item) => item.id === tab.sourceTabId)}
-					<Preview
-						overlay={isDragging}
-						previews={getPreviewsStore(tab.sourceTabId)}
-						selection={previewSelections[tab.id] ?? null}
-						chatId={(source?.id !== mainChatTabId && source?.kind === 'chat'
-							? source.chatId
-							: chatView.chatId) ?? ''}
-					/>
+					{#await import('./Preview.svelte') then { default: Preview }}
+						<Preview
+							overlay={isDragging}
+							previews={getPreviewsStore(tab.sourceTabId)}
+							selection={previewSelections[tab.id] ?? null}
+							chatId={(source?.id !== mainChatTabId && source?.kind === 'chat'
+								? source.chatId
+								: chatView.chatId) ?? ''}
+						/>
+					{/await}
 				{:else if tab.kind === 'overview'}
 					{#await import('./Overview.svelte') then { default: Overview }}
 						{@const sourceTabId =
@@ -2535,6 +2572,8 @@
 								...(chat.title ? { label: chat.title } : {})
 							})}
 						parentChatId={tab.parentChatId ?? ''}
+						besideItem={besideItems[tab.id] ?? null}
+						onSaveBeside={() => saveBeside(tab.id)}
 						parentFolderId={tab.href ? null : folderId}
 						history={chatHistory}
 						modelId={tab.href
@@ -2547,22 +2586,26 @@
 						initialDraft={tab.initialDraft ?? ''}
 					/>
 				{:else if tab.kind === 'comments' && currentComments}
-					{#key `${$user?.id}:$chatId={chatView.chatId}:${currentComments.comment_id ?? ''}`}
-						<CommentsPanel
-							embedded={true}
-							bind:view={currentComments}
-							onCountChange={setCommentCount}
-						/>
-					{/key}
+					{#await import('$lib/components/comments/CommentsPanel.svelte') then { default: CommentsPanel }}
+						{#key `${$user?.id}:$chatId={chatView.chatId}:${currentComments.comment_id ?? ''}`}
+							<CommentsPanel
+								embedded={true}
+								bind:view={currentComments}
+								onCountChange={setCommentCount}
+							/>
+						{/key}
+					{/await}
 				{:else if tab.kind === 'desktop' && target}
-					{#key target.context.modelId}
-						<Desktop
-							target={target!}
-							chatId={chatView.chatId}
-							active={panelVisible && visibleTabIds.has(tab.id)}
-							overlay={isDragging}
-						/>
-					{/key}
+					{#await import('./Tabs/Desktop.svelte') then { default: Desktop }}
+						{#key target.context.modelId}
+							<Desktop
+								target={target!}
+								chatId={chatView.chatId}
+								active={panelVisible && visibleTabIds.has(tab.id)}
+								overlay={isDragging}
+							/>
+						{/key}
+					{/await}
 				{:else if tab.kind === 'browser' || tab.kind === 'terminal'}
 					{#if chatView.pending.has(tab.id)}
 						<p
@@ -2642,47 +2685,51 @@
 						{/key}
 					{/if}
 				{:else if tab.untitled && target}
-					<UntitledFile
-						initialView={chatView.drafts.get(tab.id)}
-						bind:this={fileViews[tab.id]}
-						bind:dirty={dirtyFiles[tab.id]}
-						label={tab.label}
-						target={target!}
-						initialDirectory={tab.context?.currentDirectory}
-						isOpen={(path) =>
-							tabs.tabs.some(
-								(item) =>
-									item.id !== tab.id &&
-									item.kind === 'file' &&
-									!item.untitled &&
-									item.machineId === tab.machineId &&
-									item.path === path
-							)}
-						onSaved={(path) => {
-							chatView.drafts.delete(tab.id);
-							updateViewTab(chatView, tab.id, {
-								untitled: false,
-								dirty: false,
-								path,
-								label: path.split('/').pop() || path
-							});
-						}}
-					/>
+					{#await import('./Tabs/UntitledFile.svelte') then { default: UntitledFile }}
+						<UntitledFile
+							initialView={chatView.drafts.get(tab.id)}
+							bind:this={fileViews[tab.id]}
+							bind:dirty={dirtyFiles[tab.id]}
+							label={tab.label}
+							target={target!}
+							initialDirectory={tab.context?.currentDirectory}
+							isOpen={(path) =>
+								tabs.tabs.some(
+									(item) =>
+										item.id !== tab.id &&
+										item.kind === 'file' &&
+										!item.untitled &&
+										item.machineId === tab.machineId &&
+										item.path === path
+								)}
+							onSaved={(path) => {
+								chatView.drafts.delete(tab.id);
+								updateViewTab(chatView, tab.id, {
+									untitled: false,
+									dirty: false,
+									path,
+									label: path.split('/').pop() || path
+								});
+							}}
+						/>
+					{/await}
 				{:else if tab.kind === 'git' && tab.machineId && target}
-					<GitBar
-						standalone
-						bind:this={gitViews[tab.id]}
-						initialView={chatView.transient[`git:${tab.id}`]}
-						bind:diffMode={fileGitDiffModes[tab.machineId]}
-						bind:hideWhitespace={fileGitHideWhitespace[tab.machineId]}
-						{target}
-						chatId={chatView.chatId}
-						directory={tab.directory ?? '.'}
-						active={panelVisible && visibleTabIds.has(tab.id)}
-						onOpenFile={(path) => openFile(path, target)}
-						onOpenDirectory={(path) => openFiles(target, path)}
-						{onDraftPrompt}
-					/>
+					{#await import('./Tabs/GitBar.svelte') then { default: GitBar }}
+						<GitBar
+							standalone
+							bind:this={gitViews[tab.id]}
+							initialView={chatView.transient[`git:${tab.id}`]}
+							bind:diffMode={fileGitDiffModes[tab.machineId]}
+							bind:hideWhitespace={fileGitHideWhitespace[tab.machineId]}
+							{target}
+							chatId={chatView.chatId}
+							directory={tab.directory ?? '.'}
+							active={panelVisible && visibleTabIds.has(tab.id)}
+							onOpenFile={(path) => openFile(path, target)}
+							onOpenDirectory={(path) => openFiles(target, path)}
+							{onDraftPrompt}
+						/>
+					{/await}
 				{:else if (tab.kind === 'files' || tab.kind === 'file') && tab.machineId}
 					{@const fileTarget = isMounted ? resolveTabConnection(tab) : null}
 					<div class="flex h-full min-h-0 flex-col">
@@ -2746,28 +2793,32 @@
 							{/key}
 						</div>
 						{#if tab.kind === 'files' && fileTarget}
-							<GitBar
-								bind:this={gitViews[tab.id]}
-								initialView={chatView.transient[`git:${tab.id}`]}
-								bind:status={fileGitStatuses[tab.machineId]}
-								bind:diffMode={fileGitDiffModes[tab.machineId]}
-								bind:hideWhitespace={fileGitHideWhitespace[tab.machineId]}
-								target={fileTarget}
-								chatId={chatView.chatId}
-								directory={fileContexts[tab.id]?.currentDirectory ??
-									tab.directory ??
-									tab.path ??
-									'.'}
-								active={panelVisible && visibleTabIds.has(tab.id)}
-								onOpenFile={(path) => openFile(path, fileTarget)}
-								onOpenDirectory={(path) => openFiles(fileTarget, path)}
-								onOpenTab={(root) => openGit(tab.machineId!, root, fileTarget?.context.modelId)}
-								{onDraftPrompt}
-							/>
+							{#await import('./Tabs/GitBar.svelte') then { default: GitBar }}
+								<GitBar
+									bind:this={gitViews[tab.id]}
+									initialView={chatView.transient[`git:${tab.id}`]}
+									bind:status={fileGitStatuses[tab.machineId]}
+									bind:diffMode={fileGitDiffModes[tab.machineId]}
+									bind:hideWhitespace={fileGitHideWhitespace[tab.machineId]}
+									target={fileTarget}
+									chatId={chatView.chatId}
+									directory={fileContexts[tab.id]?.currentDirectory ??
+										tab.directory ??
+										tab.path ??
+										'.'}
+									active={panelVisible && visibleTabIds.has(tab.id)}
+									onOpenFile={(path) => openFile(path, fileTarget)}
+									onOpenDirectory={(path) => openFiles(fileTarget, path)}
+									onOpenTab={(root) => openGit(tab.machineId!, root, fileTarget?.context.modelId)}
+									{onDraftPrompt}
+								/>
+							{/await}
 						{/if}
 					</div>
 				{:else if tab.kind === 'files' && codeInterpreterEnabled}
-					<PyodideFileNav overlay={isDragging} />
+					{#await import('./PyodideFileNav.svelte') then { default: PyodideFileNav }}
+						<PyodideFileNav overlay={isDragging} />
+					{/await}
 				{/if}
 			</div>
 		{/each}
@@ -2951,9 +3002,7 @@
 								]
 									.filter(Boolean)
 									.join(' · ')}
-								aria-label={tab.kind === 'voice'
-									? $i18n.t('End call')
-									: `${$i18n.t('Close')} ${tabLabel(tab)}`}
+								aria-label={`${$i18n.t('Close')} ${tabLabel(tab)}`}
 								on:click|stopPropagation={() => closeTab(tab.id)}
 								><Icon name="xmark" class="size-3" /></button
 							>{/if}
@@ -3015,9 +3064,7 @@
 							{#each newTabViews.filter((view) => view.kind !== 'preview') as view}
 								<button
 									on:click={() =>
-										openFeatureTab(
-											view.kind as 'preview' | 'source' | 'voice' | 'comments' | 'chat'
-										)}
+										openFeatureTab(view.kind as 'preview' | 'source' | 'comments' | 'chat')}
 								>
 									{#if view.kind === 'comments'}
 										<Annotation className="size-3.5 shrink-0" />

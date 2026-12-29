@@ -2,7 +2,9 @@ import asyncio
 import base64
 import logging
 import math
+import ssl
 from contextlib import AsyncExitStack
+from functools import lru_cache
 from typing import Optional
 from urllib.parse import urlsplit
 
@@ -26,9 +28,16 @@ from open_webui.utils.mcp.apps import (
     ui_metadata,
     ui_resource_uri,
 )
+from open_webui.utils.tether import MAX_MESSAGE
 from referencing import Registry
 
 log = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=1)
+def _get_ssl_context() -> ssl.SSLContext:
+    # Avoid reloading the system CA bundle on every httpx2 client.
+    return httpx2.create_ssl_context(verify=AIOHTTP_CLIENT_SESSION_TOOL_SERVER_SSL)
 
 
 def create_httpx_client(headers=None, auth=None):
@@ -45,7 +54,7 @@ def create_httpx_client(headers=None, auth=None):
     return httpx2.AsyncClient(
         headers=headers,
         auth=auth,
-        verify=AIOHTTP_CLIENT_SESSION_TOOL_SERVER_SSL,
+        verify=_get_ssl_context(),
         # The SDK's transport defaults: reads stay open for long-lived SSE streams.
         timeout=httpx2.Timeout(30, read=300),
     )
@@ -189,9 +198,13 @@ class MCPClient:
             raise RuntimeError('MCP client is not connected.')
 
         tools = []
+        size = 0
         cursor = None
         while True:
             result = await self.client.list_tools(cursor=cursor)
+            size += len(result.model_dump_json(by_alias=True, exclude_none=True).encode())
+            if size > MAX_MESSAGE:
+                raise ValueError('MCP tool list too large')
             tools.extend(result.tools)
             cursor = result.next_cursor
             if cursor is None:

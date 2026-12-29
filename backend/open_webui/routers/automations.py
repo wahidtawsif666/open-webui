@@ -28,6 +28,7 @@ from open_webui.models.channels import Channels
 from open_webui.models.config import Config
 from open_webui.models.folders import Folders
 from open_webui.models.groups import Groups
+from open_webui.socket.main import refresh_access
 from open_webui.utils.access_control.automations import can_manage_automation, has_automation_access
 from open_webui.utils.access_control.folders import has_folder_write_access
 from open_webui.utils.access_control import has_permission, validate_access_grants
@@ -46,6 +47,7 @@ from open_webui.utils.automations import (
 from open_webui.utils.misc import get_content_from_message
 from open_webui.utils.prompt_variables import PromptVariableError, fill_variables
 from open_webui.utils.rate_limit import RateLimiter
+from open_webui.utils.recurrence import evaluate_recurrence
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -95,13 +97,12 @@ async def check_automation_triggers(form_data: AutomationForm, user, db, is_crea
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.UNAUTHORIZED)
     for trigger in form_data.data.triggers:
         if trigger.type == 'schedule':
-            trigger.rrule = localize_rrule(trigger.rrule, user.timezone)
+            try:
+                trigger.rrule = await evaluate_recurrence(localize_rrule, trigger.rrule, user.timezone)
+                await validate_rrule(trigger.rrule, tz=user.timezone)
+            except ValueError as e:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     schedules = [t.rrule for t in form_data.data.triggers if t.type == 'schedule']
-    for rrule in schedules:
-        try:
-            await validate_rrule(rrule, tz=user.timezone)
-        except ValueError as e:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     for i, rrule in enumerate(schedules or [None]):
         await check_automation_limits(None, user, rrule, db, is_create=is_create and i == 0)
 
@@ -469,8 +470,8 @@ async def update_automation_by_id(
         )
         owner_tz = await get_owner_timezone(automation, user)
         for schedule in schedules:
-            schedule.rrule = localize_rrule(schedule.rrule, owner_tz)
             try:
+                schedule.rrule = await evaluate_recurrence(localize_rrule, schedule.rrule, owner_tz)
                 await validate_rrule(schedule.rrule, tz=owner_tz)
             except ValueError as e:
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
@@ -484,6 +485,8 @@ async def update_automation_by_id(
     if form_data.expires_at != automation.expires_at:
         check_automation_expiry(form_data.expires_at, next_run_at)
     updated = await Automations.update_by_id(id, form_data, next_run_at, db=db)
+    if automation.folder_id != updated.folder_id:
+        await refresh_access()
     response = await enrich_automation(updated, db, viewer=user)
     await publish_event(
         request,
@@ -593,9 +596,11 @@ async def read_hook_variables(request: Request) -> dict:
         return variables
     if int(request.headers.get('content-length') or 0) > HOOK_MAX_BODY:
         raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
-    body = await request.body()
-    if len(body) > HOOK_MAX_BODY:
-        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > HOOK_MAX_BODY:
+            raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
     if not body.strip():
         return variables
     try:
@@ -668,6 +673,7 @@ async def delete_automation_by_id(
     await AutomationRuns.delete_by_automation(id, db=db)
     result = await Automations.delete(id, db=db)
     if result:
+        await refresh_access()
         await publish_event(
             request,
             EVENTS.AUTOMATION_DELETED,
@@ -708,6 +714,7 @@ async def update_automation_access_by_id(
         db=db,
     )
     await AccessGrants.set_access_grants('automation', id, access_grants, db=db)
+    await refresh_access()
     await publish_event(
         request,
         EVENTS.AUTOMATION_ACCESS_UPDATED,

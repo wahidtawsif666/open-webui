@@ -465,8 +465,8 @@ try:
 except (ValueError, TypeError):
     UVICORN_WORKERS = 1
 
-# tiny delta-stream frames make per-frame websocket compression CPU-bound, allow opting out (true/false)
-UVICORN_WS_PER_MESSAGE_DEFLATE = os.getenv('UVICORN_WS_PER_MESSAGE_DEFLATE', 'True').lower() == 'true'
+# tiny delta-stream frames make per-frame websocket compression CPU-bound, allow opting in (true/false)
+UVICORN_WS_PER_MESSAGE_DEFLATE = os.getenv('UVICORN_WS_PER_MESSAGE_DEFLATE', 'False').lower() == 'true'
 
 # Websocket support
 
@@ -837,6 +837,13 @@ if WEBUI_AUTH and WEBUI_SECRET_KEY == '':
     )
 
 ENABLE_COMPRESSION_MIDDLEWARE = os.getenv('ENABLE_COMPRESSION_MIDDLEWARE', 'True').lower() == 'true'
+# Comma-separated: gzip, brotli, zstd. Peak memory per open download is roughly
+# 0.3 MB for gzip, 5 MB for zstd and 35 MB for brotli.
+COMPRESSION_MIDDLEWARE_ENCODINGS = frozenset(
+    encoding.strip().lower()
+    for encoding in os.getenv('COMPRESSION_MIDDLEWARE_ENCODINGS', 'gzip').split(',')
+    if encoding.strip()
+)
 
 # Admin Account Runtime Creation
 
@@ -1043,6 +1050,10 @@ PROFILE_IMAGE_ALLOWED_MIME_TYPES = frozenset(
 _profile_image_max_data_uri_size = os.getenv('PROFILE_IMAGE_MAX_DATA_URI_SIZE', '').strip()
 PROFILE_IMAGE_MAX_DATA_URI_SIZE = int(_profile_image_max_data_uri_size) if _profile_image_max_data_uri_size else None
 
+# Largest JSON request body (bytes) parsed before the login is checked. Larger bodies need a
+# valid login, so public endpoints such as sign-in and channel webhooks reject them.
+ANONYMOUS_JSON_MAX_BYTES = int(os.getenv('ANONYMOUS_JSON_MAX_BYTES') or 1024 * 1024)
+
 # Forward Headers
 
 ENABLE_FORWARD_USER_INFO_HEADERS = os.getenv('ENABLE_FORWARD_USER_INFO_HEADERS', 'False').lower() == 'true'
@@ -1102,11 +1113,9 @@ ENABLE_CHAT_RESPONSE_BASE64_IMAGE_URL_CONVERSION = (
 )
 ENABLE_API_OUTLET_FILTERS = os.getenv('ENABLE_API_OUTLET_FILTERS', 'True').lower() == 'true'
 
-# Opt in to CPython's in-place string append optimization for streamed responses.
-# Off by default for a staged rollout. Only a host already out of memory can lose
-# text here; the default path (a full copy per chunk) raises there too.
+# Use CPython's in-place string append optimization for streamed responses.
 ENABLE_CHAT_RESPONSE_STREAM_INPLACE_APPEND = (
-    os.getenv('ENABLE_CHAT_RESPONSE_STREAM_INPLACE_APPEND', 'False').lower() == 'true'
+    os.getenv('ENABLE_CHAT_RESPONSE_STREAM_INPLACE_APPEND', 'True').lower() == 'true'
 )
 
 # When enabled, uses a hardcoded extension-to-MIME dictionary as a last-resort
@@ -1159,7 +1168,10 @@ ENABLE_RESPONSES_API_STATEFUL = os.getenv('ENABLE_RESPONSES_API_STATEFUL', 'Fals
 CHAT_STREAM_RESPONSE_CHUNK_MAX_BUFFER_SIZE = os.getenv('CHAT_STREAM_RESPONSE_CHUNK_MAX_BUFFER_SIZE', '')
 
 if CHAT_STREAM_RESPONSE_CHUNK_MAX_BUFFER_SIZE == '':
-    CHAT_STREAM_RESPONSE_CHUNK_MAX_BUFFER_SIZE = None
+    # Falls back to the upload size limit, plus a third for Base64
+    CHAT_STREAM_RESPONSE_CHUNK_MAX_BUFFER_SIZE = (
+        int(os.getenv('FILE_MAX_SIZE', os.getenv('RAG_FILE_MAX_SIZE', '0'))) * 1024 * 1024 * 4 // 3 or None
+    )
 else:
     try:
         CHAT_STREAM_RESPONSE_CHUNK_MAX_BUFFER_SIZE = int(CHAT_STREAM_RESPONSE_CHUNK_MAX_BUFFER_SIZE)
@@ -1225,6 +1237,8 @@ KNOWLEDGE_GREP_MAX_MATCHES = _int_env('KNOWLEDGE_GREP_MAX_MATCHES', 50)
 # Characters returned by view_file.
 VIEW_FILE_MAX_CHARS = _int_env('VIEW_FILE_MAX_CHARS', 100_000)
 VIEW_FILE_DEFAULT_MAX_CHARS = _int_env('VIEW_FILE_DEFAULT_MAX_CHARS', 10_000)
+
+AUDIO_INPUT_MAX_SECONDS = _int_env('AUDIO_INPUT_MAX_SECONDS', 60 * 60)
 
 # Tools/functions pip options
 

@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import copy
 import ctypes
+import hmac
+import json
 import logging
 import mimetypes
 import os
@@ -11,6 +13,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from uuid import uuid4
 
 import aiohttp
@@ -56,6 +59,7 @@ from open_webui.config import (
     ENABLE_ADMIN_EXPORT,
     ENABLE_ONEDRIVE_BUSINESS,
     ENABLE_ONEDRIVE_PERSONAL,
+    ENABLE_PASSWORD_AUTH,
     # OpenAI
     ENV,
     FRONTEND_BUILD_DIR,
@@ -87,6 +91,7 @@ from open_webui.env import (
     AUDIT_LOG_LEVEL,
     BYPASS_MODEL_ACCESS_CONTROL,
     CHANGELOG,
+    COMPRESSION_MIDDLEWARE_ENCODINGS,
     DEPLOYMENT_ID,
     ENABLE_AUDIT_ANONYMOUS_REQUESTS,
     ENABLE_AUDIT_GET_REQUESTS,
@@ -151,6 +156,7 @@ from open_webui.events import (
 )
 from open_webui.internal.db import engine, get_async_session
 from open_webui.models.access_grants import AccessGrants
+from open_webui.models.auths import Auths
 from open_webui.models.channels import Channels
 from open_webui.models.chats import ChatForm, Chats
 from open_webui.models.config import Config
@@ -207,7 +213,6 @@ from open_webui.routers import (
 )
 from open_webui.routers.retrieval import (
     get_app_embedding_function,
-    load_embedding_model,
     load_reranking_model,
 )
 from open_webui.socket.main import (
@@ -227,6 +232,7 @@ from open_webui.socket.main import (
 )
 from open_webui.runs import (
     cleanup_run,
+    clear_response_stream,
     create_run,
     get_response_streams_by_chat_id,
     has_active_runs,
@@ -249,8 +255,10 @@ from open_webui.utils.auth import (
     get_admin_user,
     get_http_authorization_cred,
     get_license_data,
+    get_optional_verified_user,
     get_verified_user,
     get_token_user,
+    verify_password,
 )
 from open_webui.utils.chat import (
     register_temporary_chat_session,
@@ -442,6 +450,13 @@ async def lifespan(app: FastAPI):
     from open_webui.utils.mfa import validate_mfa_configuration
 
     await validate_mfa_configuration()
+    if WEBUI_AUTH:
+        built_in = await Auths.authenticate_user('admin@localhost', lambda pw: verify_password('admin', pw))
+        if built_in and built_in[0].role == 'admin':
+            raise ValueError(
+                'WEBUI_AUTH is on, but the single-user account still has its built-in password. '
+                'Start with WEBUI_AUTH=False, set a new password in Settings > Account and turn WEBUI_AUTH on again.'
+            )
     await initialize_runtime_config(app)
     await migrate_legacy_webhook_config()
     await migrate_legacy_image_config()
@@ -464,9 +479,7 @@ async def lifespan(app: FastAPI):
 
     # Create admin account from env vars if specified and no users exist
     if WEBUI_ADMIN_EMAIL and WEBUI_ADMIN_PASSWORD:
-        if await create_admin_user(WEBUI_ADMIN_EMAIL, WEBUI_ADMIN_PASSWORD, WEBUI_ADMIN_NAME):
-            # Disable signup since we now have an admin
-            await Config.upsert({'ui.enable_signup': False})
+        await create_admin_user(WEBUI_ADMIN_EMAIL, WEBUI_ADMIN_PASSWORD, WEBUI_ADMIN_NAME)
 
     if SAFE_MODE:
         await Functions.deactivate_all_functions()
@@ -602,7 +615,7 @@ async def lifespan(app: FastAPI):
     await publish_event(request, EVENTS.SYSTEM_SHUTDOWN_COMPLETED, source='system')
 
 
-# ENABLE_JITER: jiter for request-body parsing; responses keep starlette's and FastAPI's own encoders.
+# Request-body parsing, with jiter when ENABLE_JITER is set; responses keep starlette's and FastAPI's own encoders.
 apply_jiter_request_json()
 
 # LICENSE covers this Open WebUI API metadata identifier.
@@ -735,7 +748,6 @@ async def initialize_runtime_config(app: FastAPI):
     except Exception as e:
         log.error(f'Error updating models: {e}')
 
-    await load_embedding_model(app)
     app.state.EMBEDDING_FUNCTION = get_app_embedding_function(app)
 
 
@@ -773,7 +785,12 @@ if audit_level != AuditLevel.NONE:
     )
 
 if ENABLE_COMPRESSION_MIDDLEWARE:
-    app.add_middleware(CompressMiddleware)
+    app.add_middleware(
+        CompressMiddleware,
+        gzip='gzip' in COMPRESSION_MIDDLEWARE_ENCODINGS,
+        brotli='brotli' in COMPRESSION_MIDDLEWARE_ENCODINGS,
+        zstd='zstd' in COMPRESSION_MIDDLEWARE_ENCODINGS,
+    )
 
 
 # Use pure ASGI middleware to avoid BaseHTTPMiddleware cancellation of in-flight DB work.
@@ -878,7 +895,7 @@ async def get_models(
     cwd: str | None = None,
     user=Depends(get_verified_user),
 ):
-    all_models = await get_all_models(request, refresh=refresh, user=user)
+    all_models = await get_all_models(request, refresh=refresh and user.role == 'admin', user=user)
 
     # Keep filter pipelines off the model menu; they work backstage.
     models = [
@@ -994,18 +1011,18 @@ async def unload_model(request: Request, form_data: ModelUnloadForm, user=Depend
             payload = JSONCodec.dumps({'model': actual_model, 'keep_alive': 0, 'prompt': ''})
 
             try:
-                timeout = aiohttp.ClientTimeout(total=30)
-                async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
-                    headers, cookies = await get_headers_and_cookies(request, url, key, api_config, user=user)
-                    async with session.post(
-                        f'{url}/api/generate',
-                        data=payload,
-                        headers=headers,
-                        cookies=cookies,
-                        ssl=AIOHTTP_CLIENT_SESSION_SSL,
-                    ) as r:
-                        if not r.ok:
-                            errors.append({'url_idx': idx, 'error': await r.text()})
+                session = await get_session()
+                headers, cookies = await get_headers_and_cookies(request, url, key, api_config, user=user)
+                async with session.post(
+                    f'{url}/api/generate',
+                    data=payload,
+                    headers=headers,
+                    cookies=cookies,
+                    ssl=AIOHTTP_CLIENT_SESSION_SSL,
+                    timeout=aiohttp.ClientTimeout(total=30),
+                ) as r:
+                    if not r.ok:
+                        errors.append({'url_idx': idx, 'error': await r.text()})
             except Exception as e:
                 log.exception(f'Failed to unload model on Ollama node {idx}: {e}')
                 errors.append({'url_idx': idx, 'error': str(e)})
@@ -1036,20 +1053,20 @@ async def unload_model(request: Request, form_data: ModelUnloadForm, user=Depend
             root_url = base_url.rstrip('/').removesuffix('/v1')
             actual_model = strip_provider_model_prefix(model_id, api_config.get('prefix_id'))
             try:
-                timeout = aiohttp.ClientTimeout(total=30)
-                async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
-                    headers, cookies = await get_headers_and_cookies(request, base_url, key, api_config, user=user)
-                    async with session.post(
-                        f'{root_url}/models/unload',
-                        json={'model': actual_model},
-                        headers=headers,
-                        cookies=cookies,
-                        ssl=AIOHTTP_CLIENT_SESSION_SSL,
-                    ) as r:
-                        if not r.ok:
-                            detail = await r.text()
-                            raise HTTPException(status_code=r.status, detail=detail)
-                        result = await r.json()
+                session = await get_session()
+                headers, cookies = await get_headers_and_cookies(request, base_url, key, api_config, user=user)
+                async with session.post(
+                    f'{root_url}/models/unload',
+                    json={'model': actual_model},
+                    headers=headers,
+                    cookies=cookies,
+                    ssl=AIOHTTP_CLIENT_SESSION_SSL,
+                    timeout=aiohttp.ClientTimeout(total=30),
+                ) as r:
+                    if not r.ok:
+                        detail = await r.text()
+                        raise HTTPException(status_code=r.status, detail=detail)
+                    result = await r.json()
             except HTTPException:
                 raise
             except Exception as e:
@@ -1329,10 +1346,13 @@ async def chat_completion(
         if is_new_chat:
             metadata['chat_id'] = str(uuid4())
 
+        delegation_id = (
+            (existing_chat.meta or {}).get('delegation_id') if metadata['internal'] and existing_chat else None
+        )
         # New replies are saved with their run and start in the same write as the turn.
         for assistant_message in message_ids:
             assistant_message['meta'] = {
-                **({'run_id': str(uuid4())} if metadata.get('session_id') else {}),
+                **({'run_id': delegation_id or str(uuid4())} if metadata.get('session_id') else {}),
                 'response_started_at': time.time(),
             }
             # Agent models disappear with their machine.
@@ -1363,6 +1383,7 @@ async def chat_completion(
             # Gate channel: branch — caller needs write access on the channel, and the
             # supplied message_id must belong to that channel and be the caller's own.
             if chat_id.startswith('channel:'):
+                await channels.check_channels_access(request, user)
                 channel_id = chat_id.removeprefix('channel:')
                 channel = await Channels.get_channel_by_id(channel_id)
                 if not channel:
@@ -1684,6 +1705,7 @@ async def chat_completion(
                 if run_id:
                     response_meta['run_id'] = run_id
                 message['meta'] = response_meta
+                message['role'] = message.get('role') or 'assistant'
                 message['done'] = False
                 message['error'] = None
                 if agent_model:
@@ -1734,15 +1756,12 @@ async def chat_completion(
                     from open_webui.utils.agents.runner import run as run_agent
 
                     response = await run_agent(request, form_data, user, metadata, model)
-                    if tasks and TASKS.TITLE_GENERATION in tasks:
-                        title_tasks = {TASKS.TITLE_GENERATION: tasks[TASKS.TITLE_GENERATION]}
-                        ctx = await build_chat_response_context(
-                            request, form_data, user, model, metadata, title_tasks, []
-                        )
+                    if tasks:
+                        ctx = await build_chat_response_context(request, form_data, user, model, metadata, tasks, [])
                         try:
                             await background_tasks_handler(ctx)
                         except Exception:
-                            log.exception('Error generating agent chat title')
+                            log.exception('Error running agent chat background tasks')
                     return response
                 # Saved chats load the message after approved tool calls run, so their results are kept
                 if metadata.get('assistant_message_id') and not is_saved_chat_id(metadata.get('chat_id')):
@@ -1865,7 +1884,9 @@ async def chat_completion(
             try:
                 chat_id = metadata.get('chat_id')
                 run_id = metadata.get('run_id')
-                if chat_id and run_id:
+                if chat_id and run_id and getattr(request.state, 'internal', False) is True:
+                    await clear_response_stream(request.app.state.redis, run_id)
+                elif chat_id and run_id:
                     await cleanup_run(request.app.state.redis, run_id, chat_id)
                     if not await has_active_runs(request.app.state.redis, chat_id):
                         event_emitter = await get_event_emitter(metadata, update_db=False)
@@ -2149,12 +2170,6 @@ async def generate_messages(
     """
     requested_model = form_data.get('model', '')
     set_audit_model(requested_model)
-    input_tokens = None
-    try:
-        input_tokens = await openai.count_anthropic_tokens(request, form_data, user)
-    except Exception:
-        # Counting must not turn a compatible generation request into an outage.
-        log.warning('Unable to count Anthropic input tokens for model %s', requested_model, exc_info=True)
 
     model_id = requested_model
     model_info = await get_model_info(request, model_id)
@@ -2162,6 +2177,7 @@ async def generate_messages(
         model_id = model_info.base_model_id
 
     passthrough_params = []
+    input_tokens = None
     models = request.app.state.OPENAI_MODELS
     if not models or model_id not in models:
         await openai.get_all_models(request, user=user)
@@ -2172,6 +2188,11 @@ async def generate_messages(
         if is_anthropic_messages_passthrough(url, api_config):
             return await passthrough_anthropic_messages(request, form_data, user)
         passthrough_params = api_config.get('passthrough_params') or []
+        try:
+            input_tokens = await openai.count_anthropic_tokens(request, form_data, user)
+        except Exception:
+            # Counting must not turn a compatible generation request into an outage.
+            log.warning('Unable to count Anthropic input tokens for model %s', requested_model, exc_info=True)
 
     # Translate Anthropic into OpenAI before sending it through the house plumbing.
     openai_payload = convert_anthropic_payload_to_chat_completions(form_data, passthrough_params)
@@ -2376,7 +2397,9 @@ async def cancel_runs_by_chat_id_endpoint(request: Request, chat_id: str, user=D
 
 
 @app.get('/api/config')
-async def get_app_config(request: Request):
+async def get_app_config(request: Request, response: Response):
+    response.headers['Cache-Control'] = 'private, no-store'
+
     user = None
     token = None
 
@@ -2498,7 +2521,7 @@ async def get_app_config(request: Request):
         **({'onboarding': True} if onboarding else {}),
         'status': True,
         'name': app.state.WEBUI_NAME,
-        'version': VERSION,
+        **({'version': VERSION} if user is not None else {}),
         'default_locale': str(DEFAULT_LOCALE),
         'i18n': config.get('ui.i18n') or {},
         'oauth': {
@@ -2523,7 +2546,7 @@ async def get_app_config(request: Request):
             'auth_trusted_header': bool(WEBUI_AUTH_TRUSTED_EMAIL_HEADER),
             'enable_signup_password_confirmation': ENABLE_SIGNUP_PASSWORD_CONFIRMATION,
             'enable_ldap': config.get('ldap.enable'),
-            'enable_signup': config.get('ui.enable_signup'),
+            'enable_signup': ENABLE_PASSWORD_AUTH and config.get('ui.enable_signup'),
             'enable_login_form': config.get('ui.enable_login_form'),
             'enable_websocket': ENABLE_WEBSOCKET_SUPPORT,
             **(
@@ -2816,12 +2839,20 @@ async def delete_event_webhook_api(request: Request, webhook_id: str, user=Depen
     return {'status': True}
 
 
+# Stable across workers and restarts, even when no explicit deployment ID is set.
+DEPLOYMENT_REVISION = hmac.digest(
+    WEBUI_SECRET_KEY.encode(),
+    json.dumps(['open-webui:deployment-revision', VERSION, DEPLOYMENT_ID]).encode(),
+    'sha256',
+).hex()[:32]
+
+
 @app.get('/api/version')
-async def get_app_version():
-    return {
-        'version': VERSION,
-        'deployment_id': DEPLOYMENT_ID,
-    }
+async def get_app_version(request: Request, response: Response):
+    response.headers['Cache-Control'] = 'private, no-store'
+    if await get_optional_verified_user(request) is None:
+        return {'revision': DEPLOYMENT_REVISION}
+    return {'revision': DEPLOYMENT_REVISION, 'version': VERSION, 'deployment_id': DEPLOYMENT_ID}
 
 
 @app.get('/api/version/updates')
@@ -2935,7 +2966,7 @@ async def register_client(request, client_id: str) -> bool:
         log.warning(f'Unable to locate MCP tool server configuration for client {client_id} during re-registration')
         return False
 
-    server_url = connection.get('url')
+    server_url = (connection.get('info') or {}).get('oauth_server_url') or connection.get('url')
     auth_type = connection.get('auth_type', 'none')
     oauth_scope = (connection.get('info') or {}).get('oauth_scope') or (connection.get('config') or {}).get(
         'oauth_scope'
@@ -2943,6 +2974,10 @@ async def register_client(request, client_id: str) -> bool:
     oauth_server_key = (connection.get('config') or {}).get('oauth_server_key')
 
     try:
+        # Keep the address the client was registered with
+        redirect_uri = resolve_oauth_client_info(connection)['redirect_uris'][0]
+        request = SimpleNamespace(base_url=redirect_uri.split('/oauth/clients/')[0])
+
         if auth_type == 'oauth_2.1_static':
             # Static credentials: rebuild from admin-provided credentials + fresh metadata
             info = connection.get('info') or {}
@@ -2977,6 +3012,10 @@ async def register_client(request, client_id: str) -> bool:
                 oauth_server_key,
                 oauth_scope=oauth_scope,
             )
+
+        # Without a discovery document the default endpoints would replace the saved ones
+        if not oauth_client_info.issuer and resolve_oauth_client_info(connection).get('issuer'):
+            raise ValueError(f'Could not discover the OAuth authorization server metadata for {server_url}')
     except InvalidToken:
         log.error(
             'OAuth client re-registration failed for %s: InvalidToken. '
@@ -3007,10 +3046,6 @@ async def register_client(request, client_id: str) -> bool:
         return False
 
     oauth_client_manager.remove_client(client_id)
-    oauth_client_info = OAuthClientInformationFull(
-        **apply_connection_oauth_options(connection, oauth_client_info.model_dump(mode='json'))
-    )
-    oauth_client_manager.add_client(client_id, oauth_client_info)
     log.info('Re-registered OAuth client %s for tool server', client_id)
     return True
 
@@ -3146,6 +3181,7 @@ async def get_manifest_json():
         async with session.get(
             external_pwa_manifest_url,
             ssl=AIOHTTP_CLIENT_SESSION_SSL,
+            trace_request_ctx={'allow_other_hosts': True},
         ) as r:
             r.raise_for_status()
             return await r.json()
@@ -3330,6 +3366,8 @@ async def serve_cache_file(
     mime, _ = mimetypes.guess_type(file_path)
     inline_safe = mime and mime.split('/', 1)[0] in {'image', 'audio', 'video'}
     headers = {'X-Content-Type-Options': 'nosniff'}
+    if mime == 'image/svg+xml':
+        headers['Content-Security-Policy'] = 'sandbox'
     if not inline_safe:
         headers['Content-Disposition'] = f'attachment; filename="{os.path.basename(file_path)}"'
     return FileResponse(file_path, headers=headers)

@@ -12,6 +12,7 @@
 		getFileById,
 		getFileBlobById
 	} from '$lib/apis/files';
+	import { mobile } from '$lib/stores';
 	import { formatFileSize } from '$lib/utils';
 	import Modal from '$lib/components/common/Modal.svelte';
 	import Spinner from '$lib/components/common/Spinner.svelte';
@@ -26,6 +27,7 @@
 	import GarbageBin from '$lib/components/icons/GarbageBin.svelte';
 	import ArrowDownTray from '$lib/components/icons/ArrowDownTray.svelte';
 	import XMark from '$lib/components/icons/XMark.svelte';
+	import { withListFocus } from '$lib/utils/listFocus';
 
 	const i18n: Writable<any> = getContext('i18n');
 	// Dynamic keys for i18next-parser.
@@ -38,6 +40,7 @@
 	let fileCount: number | null = null;
 	let query = '';
 	let searchInput: HTMLInputElement;
+	let listElement: HTMLDivElement;
 	let orderBy = 'created_at';
 	let direction = 'desc';
 	let page = 0;
@@ -271,7 +274,7 @@
 	title={$i18n.t('Delete {{count}} files?', { count: deleteIds.length })}
 	message={$i18n.t('This cannot be undone. References to these files may stop working.')}
 	confirmLabel={$i18n.t('Delete')}
-	on:confirm={deleteHandler}
+	on:confirm={() => withListFocus(listElement, deleteIds[0], deleteHandler)}
 />
 <FileItemModal bind:show={showFileItemModal} item={selectedFile} edit={false} />
 
@@ -283,14 +286,22 @@
 	}}
 	ariaLabel={$i18n.t('Files')}
 >
-	<div class="px-4 pb-3 pt-3 text-base-700 dark:text-base-200">
+	<div bind:this={listElement} class="px-4 pb-3 pt-3 text-base-700 dark:text-base-200">
+		<div class="sr-only" aria-live="polite" aria-atomic="true">
+			{selectionStatus === 'error'
+				? $i18n.t('Could not select all matching files. Your selection has not changed.')
+				: loadError
+					? $i18n.t('Could not load files.')
+					: ''}
+		</div>
+
 		<div class="mb-2 flex h-6 items-center gap-2">
-			<div class="flex flex-1 items-center gap-1.5 text-sm font-medium">
+			<h2 class="flex flex-1 items-center gap-1.5 text-sm font-medium">
 				{$i18n.t('Files')}
 				{#if shownFileCount !== null}<span class="text-xs font-normal tabular-nums text-base-400"
 						>{shownFileCount}</span
 					>{/if}
-			</div>
+			</h2>
 			<Dropdown closeOnSelect align="end">
 				<button
 					type="button"
@@ -351,6 +362,7 @@
 				<Icon name="search" class="size-3.25 shrink-0 text-base-400" />
 				<input
 					bind:this={searchInput}
+					data-focus-fallback={$mobile ? undefined : ''}
 					class="min-w-0 flex-1 bg-transparent py-1 text-xs outline-hidden placeholder:text-base-400"
 					bind:value={query}
 					disabled={showDeleteConfirmDialog}
@@ -394,7 +406,7 @@
 				<Spinner className="size-3" /><span>{$i18n.t('Selecting all matching files...')}</span>
 			</div>
 		{:else if selectionStatus === 'error'}
-			<div class="flex items-center gap-2 px-1 py-1 text-[0.6875rem] text-base-500" role="alert">
+			<div class="flex items-center gap-2 px-1 py-1 text-[0.6875rem] text-base-500">
 				<span
 					>{$i18n.t('Could not select all matching files. Your selection has not changed.')}</span
 				><button disabled={busy} class="shrink-0 underline" on:click={selectAllMatching}
@@ -507,6 +519,7 @@
 							<button
 								type="button"
 								aria-label={$i18n.t('Actions for {{filename}}', { filename: file.filename })}
+								data-focus-row={file.id}
 								disabled={busy}
 								class="flex size-6 items-center justify-center rounded-lg text-base-400 transition hover:text-base-700 disabled:opacity-40 dark:hover:text-base-200"
 								><Icon name="three-dots" class="size-3.5" /></button
@@ -524,7 +537,7 @@
 										on:click={(event) => {
 											if (event.shiftKey) {
 												deleteIds = [file.id];
-												deleteHandler();
+												withListFocus(listElement, file.id, deleteHandler);
 											} else {
 												requestDelete([file.id]);
 											}
@@ -536,7 +549,7 @@
 					</div>
 				{/each}
 				{#if loadError}
-					<div role="alert" class="py-2 text-center text-xs text-base-500">
+					<div class="py-2 text-center text-xs text-base-500">
 						{$i18n.t('Could not load files.')}
 						<button disabled={busy} class="underline" on:click={() => loadFiles()}
 							>{$i18n.t('Retry')}</button

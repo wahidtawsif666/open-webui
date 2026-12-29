@@ -60,7 +60,7 @@
 	import { beforeNavigate } from '$app/navigation';
 	import { updated } from '$app/state';
 
-	import i18n, { initI18n, getLanguages, changeLanguage } from '$lib/i18n';
+	import i18n, { initI18n, preloadI18n, getLanguages, changeLanguage } from '$lib/i18n';
 
 	import '../tailwind.css';
 	import '../app.css';
@@ -167,6 +167,7 @@
 	let pageWasHidden = false;
 	let lastVisibleAt = Date.now();
 	let disconnectReason = null;
+	let connectedAt = 0;
 
 	const BREAKPOINT = 768;
 	const DISCONNECT_TOAST_DELAY_MS = 2000;
@@ -212,6 +213,7 @@
 	};
 
 	const setupSocket = async (enableWebsocket) => {
+		let previousDeployment = null;
 		const _socket = io(`${WEBUI_BASE_URL}` || undefined, {
 			autoConnect: false,
 			reconnection: true,
@@ -244,6 +246,7 @@
 
 		_socket.on('connect', async () => {
 			console.log('connected', _socket.id);
+			connectedAt = Date.now();
 
 			// Cancel any pending disconnect toast if we reconnected quickly
 			clearDisconnectToastTimer();
@@ -256,22 +259,20 @@
 			disconnectWarningShown = false;
 			disconnectReason = null;
 
-			const res = await getVersion(getAccessToken());
-
-			const deploymentId = res?.deployment_id ?? null;
-			const version = res?.version ?? null;
-
-			if (version !== null || deploymentId !== null) {
-				if (
-					!mfaManagement &&
-					(($WEBUI_VERSION !== null && version !== $WEBUI_VERSION) ||
-						($WEBUI_DEPLOYMENT_ID !== null && deploymentId !== $WEBUI_DEPLOYMENT_ID))
-				) {
-					await unregisterServiceWorkers();
-					location.href = location.href;
-					return;
-				}
+			const res = await getVersion(getAccessToken()).catch(() => null);
+			// Older servers lack a revision. Only compare fields present on both connections.
+			const changed = ['revision', 'version', 'deployment_id'].some(
+				(key) =>
+					res?.[key] != null &&
+					previousDeployment?.[key] != null &&
+					res[key] !== previousDeployment[key]
+			);
+			if (changed && !mfaManagement) {
+				await unregisterServiceWorkers();
+				location.reload();
+				return;
 			}
+			if (res) previousDeployment = res;
 
 			clearInterval(heartbeatInterval);
 			heartbeatInterval = setInterval(
@@ -284,16 +285,11 @@
 				($config?.features?.websocket_heartbeat_interval ?? 30) * 1000
 			);
 
-			if (deploymentId !== null) {
-				WEBUI_DEPLOYMENT_ID.set(deploymentId);
+			if (res?.deployment_id != null) WEBUI_DEPLOYMENT_ID.set(res.deployment_id);
+			if (res?.version != null) {
+				WEBUI_VERSION.set(res.version);
+				window.WEBUI_VERSION = res.version;
 			}
-
-			if (version !== null) {
-				WEBUI_VERSION.set(version);
-				window.WEBUI_VERSION = version;
-			}
-
-			console.log('version', version);
 		});
 
 		_socket.on('reconnect_attempt', (attempt) => {
@@ -323,10 +319,15 @@
 			}
 
 			if (reason === 'io server disconnect' && hasSession()) {
-				checkTokenExpiry().finally(() => {
-					// Reconnecting while signing out reloads the open page without access.
-					if (hasSession() && !isAuthRedirectInProgress) _socket.connect();
-				});
+				// Wait if the server closed a new connection, or the page can reconnect in a tight loop.
+				const delay = Date.now() - connectedAt < 10000 ? 5000 : 0;
+				setTimeout(async () => {
+					// If the session was ended elsewhere, this signs out before a reconnect reloads the open page.
+					// Changing MFA settings also ends the session, but its recovery codes must stay on screen.
+					if (hasSession() && !mfaManagement)
+						await getSessionUser(getAccessToken()).catch(() => {});
+					if (hasSession() && !isAuthRedirectInProgress && !_socket.active) _socket.connect();
+				}, delay);
 			}
 
 			if (details) {
@@ -775,7 +776,7 @@
 				}
 				const title = `${data?.user?.name}${event?.channel?.type !== 'dm' ? ` (#${event?.channel?.name})` : ''}`;
 				const content = data?.content?.replace(
-					/<([@#])([^|>\s]+)(?:\|([^>]*))?>/g,
+					/<([@#])([^<|>\s]+)(?:\|((?:(?!<\1)[^>])*?))?>/g,
 					(_, trigger, id, label) => trigger + (label || id)
 				);
 
@@ -845,6 +846,15 @@
 			return false;
 		}
 	};
+
+	/** @param {RequestInfo | URL} input */
+	const hasDotSegment = (input) =>
+		typeof input === 'string' &&
+		// Model ids may start with "./" and these reads send them encoded.
+		!/^\/api\/v1\/(analytics\/models|evaluations\/leaderboard)\//.test(input) &&
+		/^\/([^?#]*(\\|\/|%2f|%5c))?(\.|%2e){1,2}(\\|\/|%2f|%5c|[?#]|$)/i.test(
+			input.replace(/[ \p{Cc}]/gu, '')
+		);
 
 	const clearExpiredSession = async () => {
 		if (isAuthRedirectInProgress) {
@@ -968,6 +978,7 @@
 	};
 
 	onMount(async () => {
+		preloadI18n();
 		const originalFetch = window.fetch.bind(window);
 		stopSession = watchSession();
 		stopTether = await initializeTether(originalFetch);
@@ -986,6 +997,8 @@
 		}
 
 		window.fetch = async (input, init) => {
+			if (hasDotSegment(input))
+				return new Response(JSON.stringify({ detail: 'Not found' }), { status: 404 });
 			if (!hasSession() || !isBackendFetch(input)) return originalFetch(input, init);
 			const headers = resolveFetchHeaders(input, init);
 			const authorization = headers.get('authorization');

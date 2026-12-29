@@ -72,7 +72,7 @@
 	import FullHeightIframe from '$lib/components/common/FullHeightIframe.svelte';
 	import OutputEditView from './OutputEditView.svelte';
 	import { getOutputText, replaceOutputMessageText, type OutputItem } from './structuredOutput';
-	import { getChatContext } from '$lib/components/chat/context';
+	import { getChatContext, getMessageStore } from '$lib/components/chat/context';
 
 	const { audioQueue, models } = getChatContext();
 
@@ -143,13 +143,14 @@
 	export let selectedModels = [];
 
 	let messageSource = history.messages[messageId];
+	$: messageStore = getMessageStore(history.messages[messageId]);
 	let message: MessageType = { ...messageSource };
 	$: isAgent =
 		message.model?.startsWith('agent:') || selectedModels.some((id) => id.startsWith('agent:'));
 	// Agents regenerate on a fork of their own conversation; continuing or copying a reply has no turn to fork.
 	$: canBranch = !isAgent;
-	$: if (history.messages) {
-		const source = history.messages[messageId];
+	$: if (messageStore) {
+		const source = $messageStore;
 		if (source) {
 			// Fast path for the fields that change most often while streaming.
 			// Responses streams update output even when legacy content is unchanged.
@@ -332,6 +333,11 @@
 				}
 			}, 100);
 		} else {
+			const queue = $audioQueue;
+			if (!queue) {
+				speaking = false;
+				return;
+			}
 			$audioQueue.setId(`${message.id}`);
 			$audioQueue.setPlaybackRate($settings.audio?.tts?.playbackRate ?? 1);
 			let synthesizing = true;
@@ -363,6 +369,8 @@
 			const voiceId = getVoiceId();
 			console.debug('Prepared message content for TTS', messageContentParts, 'voice:', voiceId);
 
+			const isStopped = () => signal.aborted || !speaking || $audioQueue !== queue;
+
 			if ($settings.audio?.tts?.engine === 'browser-kokoro') {
 				if (!$TTSWorker) {
 					await TTSWorker.set(
@@ -375,8 +383,7 @@
 				}
 
 				for (const [, sentence] of messageContentParts.entries()) {
-					if (signal.aborted) return;
-					if (!speaking) break;
+					if (isStopped()) break;
 
 					const url = await $TTSWorker
 						.generate({ text: sentence, voice: voiceId })
@@ -387,17 +394,19 @@
 							loadingSpeech = false;
 						});
 
-					if (signal.aborted) return;
+					if (isStopped()) {
+						if (url) URL.revokeObjectURL(url);
+						break;
+					}
 
-					if (url && speaking) {
+					if (url) {
 						$audioQueue.enqueue(url);
 						loadingSpeech = false;
 					}
 				}
 			} else {
 				for (const [, sentence] of messageContentParts.entries()) {
-					if (signal.aborted) return;
-					if (!speaking) break;
+					if (isStopped()) break;
 
 					const res = await synthesizeOpenAISpeech(getAccessToken(), voiceId, sentence).catch(
 						(error) => {
@@ -408,10 +417,11 @@
 						}
 					);
 
-					if (signal.aborted) return;
+					if (isStopped()) break;
 
-					if (res && speaking) {
+					if (res) {
 						const blob = await res.blob();
+						if (isStopped()) break;
 						const url = URL.createObjectURL(blob);
 						$audioQueue.enqueue(url);
 						loadingSpeech = false;
@@ -419,6 +429,10 @@
 				}
 			}
 
+			if (!signal.aborted && isStopped()) {
+				speaking = false;
+				loadingSpeech = false;
+			}
 			synthesizing = false;
 		}
 	};
@@ -726,6 +740,7 @@
 	});
 
 	onDestroy(() => {
+		speakAbort?.abort();
 		clearInterval(getVoicesLoop);
 
 		if (buttonsContainerElement) {

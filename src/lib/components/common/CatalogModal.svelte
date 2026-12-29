@@ -60,7 +60,7 @@
 <Modal ariaLabel={title} size="md" bind:show className="bg-base-0 dark:bg-base-900 rounded-3xl">
 	<div class="flex flex-col dark:text-base-200">
 		<div class="flex justify-between px-4 pt-3 pb-1 dark:text-base-100">
-			<div class="self-center text-sm font-medium">{title}</div>
+			<h2 class="self-center text-sm font-medium">{title}</h2>
 			<button
 				aria-label={$i18n.t('Close')}
 				class="self-center rounded-lg px-0 py-1 text-base-500 transition hover:text-base-700 dark:text-base-400 dark:hover:text-base-200"
@@ -84,7 +84,9 @@
 		</div>
 
 		<div class="sr-only" aria-live="polite" aria-atomic="true">
-			{#if query.trim() && !loading && !error}
+			{#if error}
+				{error}
+			{:else if query.trim() && !loading}
 				{filtered.length === 0
 					? $i18n.t('No results found')
 					: filtered.length === 1

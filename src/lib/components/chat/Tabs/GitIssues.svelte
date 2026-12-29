@@ -9,6 +9,7 @@
 	import Tooltip from '../../common/Tooltip.svelte';
 	import Markdown from '../Messages/Markdown.svelte';
 	import { copyToClipboard } from '$lib/utils';
+	import { announce } from '$lib/utils/announce';
 	import {
 		primaryButton,
 		disabledButton,
@@ -96,7 +97,8 @@
 		list?.map((person) => person.login || person.name).join(', ') || $i18n.t('None');
 
 	const copy = async (text: string) => {
-		if (!(await copyToClipboard(text))) error = $i18n.t('Could not copy to clipboard');
+		if (await copyToClipboard(text)) announce($i18n.t('Copied'));
+		else error = $i18n.t('Could not copy to clipboard');
 	};
 	const commentPrompt = (issue: Issue, item: NonNullable<Issue['comments']>[number]) =>
 		[
@@ -218,6 +220,10 @@
 </script>
 
 <div class="flex min-h-0 min-w-0 flex-1 text-[0.6875rem]">
+	<div class="sr-only" aria-live="polite" aria-atomic="true">{listError}</div>
+
+	<div class="sr-only" aria-live="polite" aria-atomic="true">{showingDetail ? error : ''}</div>
+
 	<div
 		class="min-w-0 flex-1 flex-col overflow-hidden @min-[560px]:flex @min-[560px]:flex-[0_0_var(--git-list-width)] {showingDetail
 			? 'hidden'
@@ -228,7 +234,7 @@
 			class="flex min-w-0 items-center gap-1.5 h-7 ps-2.5 pe-1 shrink-0 border-b border-base-100/50 dark:border-base-0/2"
 		>
 			<div class="sr-only" aria-live="polite" aria-atomic="true">
-				{#if search.trim() && !listLoading}
+				{#if search.trim() && !listLoading && !listError}
 					{filtered.length === 0
 						? $i18n.t('No results found')
 						: filtered.length === 1
@@ -245,7 +251,7 @@
 			<Dropdown align="end" closeOnSelect>
 				<button
 					class="flex shrink-0 items-center gap-1 h-6 px-1.5 rounded-md text-base-400 dark:text-base-500 hover:text-base-700 dark:hover:text-base-300 transition-colors duration-75"
-					aria-label={$i18n.t('Filter issues')}
+					aria-label={`${$i18n.t('Filter issues')}: ${states.find((option) => option.value === state)?.label}`}
 					><span class="text-[0.6875rem]"
 						>{states.find((option) => option.value === state)?.label}</span
 					><Icon name="chevron-down" class="size-2.25" /></button
@@ -253,6 +259,8 @@
 				<div slot="content">
 					<DropdownMenu className="w-32">
 						{#each states as option}<button
+								role="menuitemradio"
+								aria-checked={state === option.value}
 								on:click={() => {
 									if (state === option.value) return;
 									state = option.value;
@@ -274,13 +282,13 @@
 			</Tooltip>
 		</div>
 		{#if listError}<div
-				role="alert"
 				class="px-2.5 py-1.5 text-[0.6875rem] text-base-500 dark:text-base-400 break-words"
 			>
 				{listError}
 			</div>{/if}
 		<div class="min-h-0 flex-1 overflow-y-auto scrollbar-hidden">
 			{#each filtered as issue (issue.number)}<button
+					aria-current={selected?.number === issue.number ? 'true' : undefined}
 					class="flex w-full min-w-0 flex-col px-2.5 py-1.5 text-start border-b border-base-50/50 dark:border-base-0/2 transition-colors duration-75 {selected?.number ===
 					issue.number
 						? 'bg-base-100/40 dark:bg-base-800/25'
@@ -370,7 +378,6 @@
 			</div>
 		{/if}
 		{#if error && showingDetail}<div
-				role="alert"
 				class="px-2.5 py-1.5 text-[0.6875rem] text-base-500 dark:text-base-400 break-words"
 			>
 				{error}

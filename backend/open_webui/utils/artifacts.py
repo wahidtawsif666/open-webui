@@ -12,6 +12,7 @@ import re
 import time
 import uuid
 import zipfile
+from itertools import pairwise
 from pathlib import Path
 from typing import Literal
 
@@ -24,21 +25,24 @@ from open_webui.models.auth_sessions import session_deadline
 from open_webui.models.auths import Auths
 from open_webui.models.config import Config
 from open_webui.models.files import Files
+from open_webui.models.users import UserModel, Users
 from open_webui.storage.provider import Storage
 from open_webui.utils.access_control import has_permission
 from open_webui.utils.access_control.artifacts import has_artifact_access
 from open_webui.utils.access_control.files import has_access_to_file
 from open_webui.utils.auth import create_token, decode_token, is_verified_user
+from open_webui.utils.chat_id import CHANNEL_CHAT_ID_PREFIX
 from open_webui.utils.files import FILE_CONTENT_URL_PATTERN
 from open_webui.utils.machines import get_machine_archive
 from open_webui.utils.skill_files import MAX_FILES, MAX_IMPORT_BYTES, validate_path
-from open_webui.utils.validate import IMAGE_FORMATS
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 log = logging.getLogger(__name__)
 
 PAGE_SCRIPT = (Path(__file__).parent / 'artifact_page.js').read_text(encoding='utf-8')
+PREVIEW_MAX_BYTES = 4 * 1024 * 1024
+PREVIEW_MAX_PIXELS = 1_000_000
 
 # What the platform's own table may lack or get wrong; a browser refuses scripts and modules with another type.
 CONTENT_TYPES = {
@@ -121,11 +125,6 @@ def tool_summary(tool: dict) -> dict:
 # deleted once no version lists them.
 
 
-def content_type_of(path: str) -> str:
-    extension = posixpath.splitext(path)[1].lower()
-    return CONTENT_TYPES.get(extension) or mimetypes.guess_type(path)[0] or 'application/octet-stream'
-
-
 _download_lock = asyncio.Lock()
 
 
@@ -195,6 +194,8 @@ async def read_source(request, user, metadata: dict, source: str) -> dict[str, b
 
 async def apply_operations(artifact_id: str, files: list[dict], operations: list, request, user, metadata: dict):
     """The file list after the operations, and what was stored for it. Nothing stays stored if one fails."""
+    if len(operations) > 2 * MAX_FILES:
+        raise ArtifactOperationError(f'One request may contain at most {2 * MAX_FILES} operations')
     limit = await Config.get('rag.file.max_size')
     result = {file['path']: file for file in files}
     contents = {file['hash']: file['storage_path'] for file in files}
@@ -217,16 +218,20 @@ async def apply_operations(artifact_id: str, files: list[dict], operations: list
                 )
                 stored.append(storage_path)
             contents[digest] = storage_path
+        extension = posixpath.splitext(path)[1].lower()
         result[path] = {
             'path': path,
             'size': len(data),
-            'content_type': content_type_of(path),
+            'content_type': CONTENT_TYPES.get(extension)
+            or mimetypes.guess_type(path)[0]
+            or 'application/octet-stream',
             'hash': digest,
             'storage_path': contents[digest],
         }
 
     def under(path: str) -> list[str]:
-        return [name for name in result if not path or name == path or name.startswith(path + '/')]
+        folder = path + '/'
+        return [name for name in result if not path or name == path or name.startswith(folder)]
 
     try:
         for index, raw in enumerate(operations):
@@ -270,16 +275,23 @@ async def apply_operations(artifact_id: str, files: list[dict], operations: list
                     for name in matched:
                         del result[name]
             except (ValueError, ValidationError) as e:
-                reason = e.errors()[0]['msg'] if isinstance(e, ValidationError) else str(e)
+                reason = (
+                    '; '.join(
+                        f'{field}: {error["msg"]}' if (field := '.'.join(map(str, error['loc']))) else error['msg']
+                        for error in e.errors(include_input=False)
+                    )
+                    if isinstance(e, ValidationError)
+                    else str(e)
+                )
                 raise ArtifactOperationError(f'Operation {index}: {reason}') from e
 
         if 'index.html' not in result:
             raise ArtifactOperationError('An artifact needs an index.html')
         if len(result) > MAX_FILES:
             raise ArtifactOperationError(f'An artifact may contain at most {MAX_FILES} files')
-        for path in result:
-            if any(str(parent) in result for parent in Path(path).parents if str(parent) != '.'):
-                raise ArtifactOperationError(f'A file is also used as a folder: {path}')
+        for parent, path in pairwise(sorted(name + '/' for name in result)):
+            if path.startswith(parent):
+                raise ArtifactOperationError(f'A file is also used as a folder: {path[:-1]}')
     except BaseException:
         await delete_contents(stored)
         raise
@@ -340,9 +352,22 @@ async def call_artifact_tool(request, user, artifact: ArtifactModel, name: str, 
     tool = next((tool for tool in artifact.data['tools'] if f'{tool["namespace"]}.{tool["name"]}' == name), None)
     if not tool:
         raise HTTPException(403, f'This artifact may not call "{name}".')
+    if not await is_approved(user, artifact.id, artifact.data):
+        raise HTTPException(409, 'This artifact changed. Open it again.')
     extra_params = await tool_params(request, user)
     builtins = await get_automation_builtins(request, extra_params) if tool['source']['type'] == 'builtin' else {}
     return await call_tool_source(request, user, tool['source'], arguments, extra_params, builtins)
+
+
+async def is_approved(user: UserModel, artifact_id: str, data: dict) -> bool:
+    """Whether the page is the one this person allowed. A new title alone changes nothing."""
+    ui_settings = (user.settings.ui if user.settings else None) or {}
+    version_id = (ui_settings.get('artifactTools') or {}).get(artifact_id)
+    # Older approvals are lists of tool names.
+    if not isinstance(version_id, str):
+        return False
+    entry = await ArtifactHistories.get_history_by_id(artifact_id, version_id)
+    return entry is not None and entry.snapshot['data'] == data
 
 
 # Changes
@@ -409,6 +434,14 @@ async def update_artifact(
         await delete_contents(stored)
         raise
     if updated.version_id != artifact.version_id:
+        chat_id = metadata.get('chat_id') if metadata else None
+        is_own_change = metadata is None or (
+            chat_id and not chat_id.startswith(CHANNEL_CHAT_ID_PREFIX) and not metadata.get('automation_id')
+        )
+        has_new_tools = any(tool not in artifact.data['tools'] for tool in updated.data['tools'])
+        if is_own_change and not has_new_tools and await is_approved(user, artifact.id, artifact.data):
+            approvals = {**user.settings.ui['artifactTools'], artifact.id: updated.version_id}
+            await Users.update_user_settings_by_id(user.id, {'ui': {'artifactTools': approvals}})
         await emit_to_artifact(artifact.id, 'artifact:updated', {'version_id': updated.version_id})
     return updated
 
@@ -459,7 +492,9 @@ async def delete_artifact(artifact: ArtifactModel) -> None:
 async def set_artifact_preview(artifact: ArtifactModel, version_id: str, data: bytes) -> bool:
     def encode() -> bytes:
         # Encoding it again makes sure that what is served is a picture.
-        with Image.open(io.BytesIO(data), formats=IMAGE_FORMATS) as image:
+        with Image.open(io.BytesIO(data), formats=('PNG',)) as image:
+            if image.width * image.height > PREVIEW_MAX_PIXELS:
+                raise ValueError('Preview image must be at most 1 megapixel.')
             output = io.BytesIO()
             image.convert('RGB').save(output, 'PNG', optimize=True)
             return output.getvalue()
@@ -533,6 +568,8 @@ async def create_artifact_view(
         'path': f'/api/v1/artifacts/view/{token}/',
         'closed': closed,
         'tools': [tool_summary(tool) for tool in snapshot['data']['tools']],
+        'version_id': version_id or artifact.version_id,
+        'approved': await is_approved(user, artifact.id, snapshot['data']),
     }
 
 
@@ -561,7 +598,7 @@ def closed_page_csp(base: str) -> str:
 def add_page_script(html: str) -> str:
     script = f'<script>{PAGE_SCRIPT}</script>'
     # Before anything of the page's own, but after the doctype, which has to come first.
-    for tag in (r'<head\b[^>]*>', r'<html\b[^>]*>', r'<!doctype\b[^>]*>'):
+    for tag in (r'<head\b[^<>]*>', r'<html\b[^<>]*>', r'<!doctype\b[^<>]*>'):
         if match := re.search(tag, html, re.I):
             return html[: match.end()] + script + html[match.end() :]
     return script + html

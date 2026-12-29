@@ -100,7 +100,7 @@ def keep_target_refs(target: Optional[dict], previous: Optional[dict]) -> Option
 
 class AutomationSchedule(BaseModel):
     type: Literal['schedule'] = 'schedule'
-    rrule: str
+    rrule: str = Field(max_length=100_000)
 
 
 class AutomationWebhook(BaseModel):
@@ -548,6 +548,8 @@ class AutomationTable:
 
             result = await db.execute(stmt)
             rows = result.scalars().all()
+            if not rows:
+                return []
 
             from open_webui.utils.automations import schedule_next_run
             from open_webui.utils.recurrence import RecurrenceEvaluationTimeout

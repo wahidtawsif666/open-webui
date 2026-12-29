@@ -169,6 +169,8 @@
 
 <PageTitle title={`${artifact?.title ?? $i18n.t('Artifact')} / ${$WEBUI_NAME}`} />
 
+<div class="sr-only" aria-live="polite" aria-atomic="true">{error ?? ''}</div>
+
 {#if artifact}
 	<AccessControlModal
 		bind:show={showAccessControlModal}
@@ -278,7 +280,13 @@
 		{/if}
 
 		<div class="min-h-0 flex-1">
-			<ArtifactFrame bind:this={frame} {artifact} versionId={selectedVersion?.id ?? null} />
+			<!-- Its widget on Home can't ask, so the page does -->
+			<ArtifactFrame
+				bind:this={frame}
+				{artifact}
+				versionId={selectedVersion?.id ?? null}
+				onReady={() => isOnHome && frame.allowTools()}
+			/>
 		</div>
 	{:else if error}
 		<div class="p-4 text-sm text-base-500">{error}</div>

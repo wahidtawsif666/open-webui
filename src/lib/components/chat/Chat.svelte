@@ -3,7 +3,7 @@
 	import { getMachines } from '$lib/apis/machines';
 	import { resolveToolApprovalMode } from '$lib/utils/toolPermissions';
 	import type { AppLayoutContext, MachineContext } from '$lib/types';
-	import { setChatContext } from './context';
+	import { getMessageStore, setChatContext } from './context';
 	import {
 		estimateRequestTokens,
 		captureUsageCheckpoint,
@@ -28,6 +28,7 @@
 
 	import {
 		chatId as _chatId,
+		canUseFolders,
 		config,
 		type Model,
 		models as _models,
@@ -173,6 +174,7 @@
 	import { getOAuthClientAuthorizationUrl, initiateOAuthRedirect } from '$lib/apis/configs';
 
 	import Banner from '../common/Banner.svelte';
+	import ChatFolderMenu from './MessageInput/ChatFolderMenu.svelte';
 	import MessageInput from '$lib/components/chat/MessageInput.svelte';
 	import Messages from '$lib/components/chat/Messages.svelte';
 	import Navbar from '$lib/components/chat/Navbar.svelte';
@@ -187,6 +189,7 @@
 	import Placeholder from './Placeholder.svelte';
 	import Team from '$lib/components/teams/Team.svelte';
 	import FilesOverlay from './MessageInput/FilesOverlay.svelte';
+	import CallPanel from './MessageInput/CallPanel.svelte';
 	import NotificationToast from '../NotificationToast.svelte';
 	import Spinner from '../common/Spinner.svelte';
 	import Modal from '../common/Modal.svelte';
@@ -205,6 +208,7 @@
 	import {
 		isMachine,
 		isMachineRef,
+		getSavedMachineId,
 		machineEventName,
 		machineIdOf,
 		metaMachineIdOf,
@@ -235,13 +239,17 @@
 		!!$user?.permissions?.chat?.temporary_enforced;
 	const selectedFolder = embedded ? writable<FolderDetails | null>(null) : _selectedFolder;
 	const showTabs = embedded ? writable(get(_showTabs)) : _showTabs;
-	// the call lives in the main chat's voice tab, so a side chat is never in it
+	// the call belongs to the main chat, so a side chat is never in it
 	const voiceCall = embedded ? writable(false) : _voiceCall;
 	const showEmbeds = embedded ? writable(false) : _showEmbeds;
 	const selectedMachineId = tabbed ? writable(get(_selectedMachineId)) : _selectedMachineId;
 	const machineSkills = tabbed ? writable<any[]>([]) : _machineSkills;
 	const models = tabbed ? writable(get(_models)) : _models;
+	// What the composer shows of `besideItem`, and the first message takes along.
+	const shownBesideItem = writable<Record<string, any> | null>(null);
 	setChatContext({
+		besideItem: shownBesideItem,
+		dismissBesideItem: () => (besideDismissed = true),
 		chatId,
 		models,
 		temporary: temporaryChat,
@@ -256,6 +264,11 @@
 	});
 	export let embeddedTitle = '';
 	export let embeddedChats = [];
+	/** What the pane beside this chat shows, as an attachment. */
+	export let besideItem: Record<string, any> | null = null;
+	export let onSaveBeside: (() => Promise<void>) | null = null;
+	/** Removed from the composer; it stays off until another new chat starts. */
+	export let besideDismissed = false;
 	export let embeddedDraftKey = '';
 	export let embeddedDraft: {
 		controls?: ReturnType<typeof getChatInputControls>;
@@ -350,6 +363,8 @@
 	let userScrolled: boolean = false;
 	$: isNearTop = lastScrollTop <= 100;
 
+	let showEmbedConfirmation = false;
+	let embedPrompt = '';
 	let showEventConfirmation = false;
 	let pendingUrlActions: { urls: string[]; call: boolean } | null = null;
 	let eventConfirmationTitle = '';
@@ -618,6 +633,10 @@
 	};
 
 	let chat: any = null;
+	$: folderSelector =
+		$canUseFolders && !$temporaryChat && !isShared && !$selectedFolder && (!embedded || tabbed)
+			? renderFolderSelector
+			: undefined;
 	$: chatFolderId = (chat ? chat.folder_id : (draftFolderId ?? $selectedFolder?.id)) ?? null;
 	$: if ($machines && chatFolderId)
 		void loadFolderDetails(getAccessToken(), chatFolderId).catch(() => null);
@@ -1200,7 +1219,7 @@
 		const signal = startChatLoad();
 		modelDefaults = null;
 		cancelBrowserInteractions();
-		bridge?.end();
+		if ($chatId !== chatIdProp) endCall();
 		noteChatDebug('navigateHandler start');
 		// Mark the outgoing chat as read before loading the new one.
 		// $chatId still holds the previous chat here — loadChat() updates it.
@@ -1303,7 +1322,9 @@
 		if (embeddedDraft?.submit || initialPrompt) {
 			await tick();
 			if (!signal.aborted)
-				submitHandler(embeddedDraft?.submit ? embeddedDraft.prompt : initialPrompt);
+				submitHandler(embeddedDraft?.submit ? embeddedDraft.prompt : initialPrompt, {
+					attachBeside: false
+				});
 		}
 	};
 
@@ -1792,16 +1813,13 @@
 		const attachment = history.messages[message?.parentId]?.files?.find(
 			(file: any) => file.type === 'filesystem'
 		);
-		if (attachment) {
-			if (machineIdOf(attachment) && machineIdOf(attachment) !== $selectedMachineId) return;
-			if (machineEventName(type) === 'display_file' && machineContext?.file?.path === data.path)
-				showFileNavDir.set(data.path);
-			return;
-		}
+		if (machineIdOf(attachment) && machineIdOf(attachment) !== $selectedMachineId) return;
 		const event = machineEventName(type);
 		if (event === 'display_file') {
-			if (!data?.path) return;
+			if (!data?.path || attachment) return;
 			if (($settings?.machineFileDisplay ?? $settings?.terminalFileDisplay) === 'inline') return;
+			// Narrow screens keep the chat in view; the file opens from its card.
+			if ($mobile) return;
 			displayFileHandler(data.path, { showTabs, showFileNavPath }, { page: data?.page });
 		} else if (event === 'write_file' || event === 'replace_file_content') {
 			if (!data?.path) return;
@@ -2012,7 +2030,7 @@
 		}
 		if ((!currentId || follow) && incoming.currentId && next[incoming.currentId]) {
 			history.currentId = incoming.currentId;
-			autoScrollToBottom();
+			if (shouldAutoScrollResponse()) scrollToBottom();
 		}
 		history = history;
 	};
@@ -2254,7 +2272,7 @@
 						history.messages[data.checkpoint_message_id].contextSummaryReplyId =
 							data.context_summary_reply_id;
 					}
-					autoScrollToBottom();
+					if (shouldAutoScrollResponse()) scrollToBottom();
 				} else if (type === 'chat:active') {
 					if (!data?.active) {
 						runIds = null;
@@ -2304,6 +2322,9 @@
 					}
 				} else if (type === 'chat:message:delta' || type === 'message') {
 					message.content += data.content;
+					updateStreamingMessage(message);
+					onHistoryChange(history);
+					return;
 				} else if (type === 'chat:message' || type === 'replace') {
 					message.content = data.content;
 				} else if (type === 'chat:message:voice') {
@@ -2471,6 +2492,13 @@
 		}
 	};
 
+	const confirmEmbedPrompt = (text: unknown) => {
+		// Never replace or cover a dialog the user is already reading.
+		if (typeof text !== 'string' || showEmbedConfirmation || showEventConfirmation) return;
+		embedPrompt = text;
+		showEmbedConfirmation = true;
+	};
+
 	const onMessageHandler = async (event: {
 		origin: string;
 		source: unknown;
@@ -2512,17 +2540,7 @@
 					await tick();
 					submitHandler(prompt);
 				} else {
-					eventConfirmationInput = false;
-					eventConfirmationTitle = $i18n.t('Confirm Prompt from Embed');
-					eventConfirmationMessage = prompt;
-					eventInteractionId = null;
-					eventCallback = async (confirmed: boolean) => {
-						if (confirmed) {
-							await tick();
-							submitHandler(prompt);
-						}
-					};
-					showEventConfirmation = true;
+					confirmEmbedPrompt(prompt);
 				}
 			}
 		}
@@ -2546,17 +2564,7 @@
 					await tick();
 					submitHandler(event.data.text);
 				} else {
-					eventConfirmationInput = false;
-					eventConfirmationTitle = $i18n.t('Confirm Prompt from Embed');
-					eventConfirmationMessage = event.data.text;
-					eventInteractionId = null;
-					eventCallback = async (confirmed: boolean) => {
-						if (confirmed) {
-							await tick();
-							submitHandler(event.data.text);
-						}
-					};
-					showEventConfirmation = true;
+					confirmEmbedPrompt(event.data.text);
 				}
 			}
 		}
@@ -2750,6 +2758,10 @@
 				}
 				chatId.set('');
 				chatTitle.set('');
+
+				pendingScrollTick = false;
+				cancelAnimationFrame(scrollRAF);
+				clearTimeout(contentsRAF);
 
 				window.removeEventListener('message', onMessageHandler);
 				$socket?.off('events', chatEventHandler);
@@ -2996,12 +3008,15 @@
 	const onHistoryChange = (history) => {
 		if (history) {
 			bridge?.update();
-			clearTimeout(contentsRAF);
-			contentsRAF = setTimeout(() => {
-				getContents();
-				contentsRAF = null;
-			}, 0);
+			if (!contentsRAF) {
+				contentsRAF = setTimeout(() => {
+					contentsRAF = null;
+					getContents();
+				}, 250);
+			}
 		} else {
+			clearTimeout(contentsRAF);
+			contentsRAF = null;
 			previews.set([]);
 		}
 	};
@@ -3010,6 +3025,11 @@
 
 	let callMode = 'current';
 	let bridge: RealtimeCall;
+	// A call belongs to the chat it started in.
+	const endCall = () => {
+		bridge?.end();
+		voiceCall.set(false);
+	};
 	let releaseCallWakeLock = () => {};
 	const updateCallWakeLock = (active: boolean) => {
 		releaseCallWakeLock();
@@ -3206,7 +3226,7 @@
 			},
 			error: (message) => toast.error(message)
 		});
-		return () => bridge?.end();
+		return endCall;
 	});
 	/** A chat in a folder opens as one of the folder's tabs. */
 	const openInFolder = async (id: string, preserveTabs: boolean) => {
@@ -3288,9 +3308,10 @@
 		routeChanged = !embedded;
 		stopAudio();
 	});
-	beforeNavigate(() => {
+	beforeNavigate(({ to }) => {
 		if (!loading && !$temporaryChat) void saveDraft(getChatInputDraft(), getDraftChatId(), false);
-		bridge?.end();
+		// Another chat may open in a tab beside this one, which then stays mounted.
+		if (to?.route.id === '/(app)/c/[id]' && to.params?.id !== $chatId) endCall();
 		pendingUrlActions = null;
 	});
 	$: if (!$user && (bridge?.connected || bridge?.connecting)) bridge.end();
@@ -3423,7 +3444,6 @@
 		}
 
 		voiceCall.set(true);
-		showTabs.set(true);
 	};
 
 	// New Chat buttons swap the page without navigating, so the router doesn't announce it.
@@ -3447,6 +3467,7 @@
 		if (queuedPrompt) newChatPrompt.set(null);
 		// Older folder links may include the task alongside the prompt.
 		draftTaskId = embedded ? null : searchParams.get('task');
+		if (!embedded) draftFolderId = null;
 		mainChatHref = '/';
 		if (url?.pathname === '/') {
 			mainChatHref += url.search + url.hash;
@@ -3454,6 +3475,7 @@
 		if (destinationFolder?.id) mainChatHref = `/folders/${destinationFolder.id}`;
 
 		tabs?.resetForChatSwitch();
+		besideDismissed = false;
 		cacheOpenChat();
 		loading = true;
 		if (
@@ -3469,7 +3491,7 @@
 		if (signal.aborted) return;
 		if ($chatId) machineContext = null;
 		cancelBrowserInteractions();
-		bridge?.end();
+		endCall();
 		console.log('initNewChat');
 		resetWebSearchConfirmation();
 
@@ -3585,7 +3607,6 @@
 		if ($mobile) {
 			await showTabs.set(false);
 		}
-		await voiceCall.set(false);
 
 		if (!embedded && !preserveTabs && $page.url.pathname.includes('/c/')) {
 			window.history.replaceState(window.history.state, '', `/`);
@@ -3607,7 +3628,7 @@
 		await chatId.set('');
 		if (!machineIdOf(destinationFolder?.data)) {
 			selectedMachineId.set(
-				$config?.features?.enable_tool_servers ? (localStorage.selectedMachineId ?? null) : null
+				$config?.features?.enable_tool_servers ? getSavedMachineId($machines) : null
 			);
 		}
 		chatIdProp = '';
@@ -3753,7 +3774,7 @@
 					await tick();
 					if (event.handoff.isCurrent()) {
 						event.handoff.complete();
-						void submitHandler(event.data.query ?? '');
+						void submitHandler(event.data.query ?? '', { attachBeside: false });
 					} else {
 						event.handoff.complete('The handoff expired. Send again from Spotlight.');
 					}
@@ -3773,7 +3794,7 @@
 
 		await tick();
 		if (!$mobile) messageInput?.focus({ preventScroll: true });
-		if (queuedPrompt) submitHandler(queuedPrompt);
+		if (queuedPrompt) submitHandler(queuedPrompt, { attachBeside: false });
 	};
 
 	// The history of a chat shown from the cache, until the server's copy replaces it.
@@ -4117,15 +4138,26 @@
 
 	let scrollRAF = null;
 	let contentsRAF = null;
+	let pendingScrollTick: boolean = false;
 	const autoScrollToBottom = () => {
-		if (!shouldAutoScrollResponse()) return;
+		if (!shouldAutoScrollResponse() || pendingScrollTick) return;
 
-		if (!scrollRAF) {
-			scrollRAF = requestAnimationFrame(async () => {
+		pendingScrollTick = true;
+		// Queue after Svelte flushes so this rAF runs behind child Markdown/Messages rAF updates.
+		tick().then(() => {
+			if (!pendingScrollTick) return;
+			pendingScrollTick = false;
+			if (!shouldAutoScrollResponse()) return;
+			cancelAnimationFrame(scrollRAF);
+			scrollRAF = requestAnimationFrame(() => {
 				scrollRAF = null;
-				if (shouldAutoScrollResponse()) await scrollToBottom();
+				if (!shouldAutoScrollResponse() || !messagesContainerElement) return;
+				const { scrollHeight, scrollTop, clientHeight } = messagesContainerElement;
+				if (scrollHeight - scrollTop <= clientHeight + 1) return;
+				messagesContainerElement.scrollTop = scrollHeight;
+				lastScrollTop = messagesContainerElement.scrollTop;
 			});
-		}
+		});
 	};
 
 	let processingQueueChats = new Set<string>();
@@ -4542,6 +4574,14 @@
 		}
 	};
 
+	// Updates only this message's store; `history` is not invalidated.
+	// Anything that needs live streaming text must read getMessageStore().
+	const updateStreamingMessage = (message: { id: string }) => {
+		getMessageStore(history.messages[message.id])?.update((current) =>
+			Object.assign(current, message)
+		);
+	};
+
 	const responseCompletionEventHandler = (data, message) => {
 		message.output = applyResponseStreamEvent(message.output ?? [], data);
 
@@ -4559,8 +4599,12 @@
 			message.content = getOutputText(message.output) || message.content;
 		}
 
+		if (data?.type?.endsWith('.delta')) {
+			updateStreamingMessage(message);
+			if (data.type === 'response.output_text.delta') onHistoryChange(history);
+			return;
+		}
 		history.messages[message.id] = message;
-		history = history;
 	};
 
 	const chatCompletionEventHandler = async (data, message, chatId, shared = false) => {
@@ -4648,7 +4692,6 @@
 		}
 
 		history.messages[message.id] = message;
-		history = history;
 
 		if (done) {
 			message.done = true;
@@ -5178,6 +5221,7 @@
 				!_chatId &&
 				(tabbed ||
 					$selectedFolder ||
+					draftFolderId ||
 					context?.currentDirectory ||
 					tabs?.hasTerminalTabs() ||
 					isPerChatMachine(machineId))
@@ -5196,13 +5240,44 @@
 		return _chatId;
 	};
 
+	const getShownBesideItem = (..._dependencies: unknown[]) => {
+		const item = besideItem;
+		if (!item || besideDismissed || loading || $chatId || history.currentId) return null;
+		if (files.some((file) => file.type === item.type && file.id === item.id)) return null;
+		const maxCount = $config?.file?.max_count ?? null;
+		if (maxCount !== null && files.length + chatFiles.length >= maxCount) return null;
+		// A message's files share one machine.
+		const machineFile = item.type === 'filesystem' && files.find((f) => f.type === 'filesystem');
+		return machineFile && machineIdOf(machineFile) !== machineIdOf(item) ? null : item;
+	};
+	$: shownBesideItem.set(
+		getShownBesideItem(
+			besideItem,
+			besideDismissed,
+			loading,
+			$chatId,
+			history,
+			files,
+			chatFiles,
+			$config
+		)
+	);
+
 	const submitHandler = async (
 		userPrompt: string,
 		{
 			_raw = false,
-			bridge: bridgeRequest = null
-		}: { _raw?: boolean; bridge?: { userMessageId: string; modelId: string } | null } = {}
+			bridge: bridgeRequest = null,
+			attachBeside = true
+		}: {
+			_raw?: boolean;
+			bridge?: { userMessageId: string; modelId: string } | null;
+			attachBeside?: boolean;
+		} = {}
 	): Promise<BridgeSubmission> => {
+		// Setting up the chat clears it, so it is read first.
+		const beside = attachBeside ? $shownBesideItem : null;
+		const withBeside = (list: any[]) => (beside ? [...list, beside] : list);
 		if (embedded && onBeforeNoteSubmit) {
 			try {
 				await onBeforeNoteSubmit();
@@ -5327,6 +5402,20 @@
 
 		if (!bridgeRequest) blurMobileInput();
 
+		if (beside) {
+			const currentHistory = history;
+			processing = 'uploading';
+			try {
+				await (onSaveBeside ?? tabs?.saveBeside)?.();
+			} catch {
+				// The page has said why its edits could not be saved.
+				return { status: 'rejected' };
+			} finally {
+				processing = '';
+			}
+			if (history !== currentHistory) return { status: 'rejected' };
+		}
+
 		// Uploads need the chat first. Otherwise the message shows at once and submitPrompt sets
 		// up the chat, which can take several round trips (e.g. a folder's working directory).
 		if (
@@ -5336,7 +5425,7 @@
 			const currentHistory = history;
 			processing = 'uploading';
 			try {
-				const _chatId = await getChatId(currentHistory);
+				const _chatId = await getChatId(currentHistory, withBeside(files));
 				if (_chatId === null || history !== currentHistory) return { status: 'rejected' };
 				if (!(await messageInput?.uploadPendingFiles(_chatId || (await initChatHandler(history)))))
 					return { status: 'rejected' };
@@ -5358,7 +5447,10 @@
 			if (bridgeRequest) return { status: 'deferred' };
 			chatRequestQueues.update((q) => ({
 				...q,
-				[$chatId]: [...(q[$chatId] ?? []), { id: uuidv4(), prompt: userPrompt, files }]
+				[$chatId]: [
+					...(q[$chatId] ?? []),
+					{ id: uuidv4(), prompt: userPrompt, files: withBeside(files) }
+				]
 			}));
 			messageInput?.setText('');
 			prompt = '';
@@ -5399,7 +5491,7 @@
 		// Clear input and submit
 		messageInput?.setText('');
 		prompt = '';
-		const _files = structuredClone(files);
+		const _files = structuredClone(withBeside(files));
 		files = [];
 		messageInput?.setText('');
 
@@ -6323,7 +6415,7 @@
 				getAccessToken(),
 				{
 					id: _chatId,
-					title: draftTitle || 'New Chat',
+					title: selectedModelIds[0]?.startsWith('agent:') ? 'New Chat' : draftTitle || 'New Chat',
 					...(parentChatId && { originalChatId: parentChatId, branchPointMessageId }),
 					models: selectedModels,
 					machine_id: $selectedMachineId,
@@ -6621,6 +6713,17 @@
 	};
 </script>
 
+{#snippet renderFolderSelector()}
+	{#if !$chatId && !history.currentId}
+		<ChatFolderMenu
+			bind:folderId={draftFolderId}
+			{selectedMachineId}
+			machineLocked={machineFixed}
+			disabled={loading || generating}
+		/>
+	{/if}
+{/snippet}
+
 {#snippet renderChatMenu()}
 	<ChatMenu
 		chat={{
@@ -6736,7 +6839,7 @@
 	<Modal ariaLabel={$i18n.t('Chat Variables')} bind:show={showChatVariablesModal} size="md">
 		<div>
 			<div class="flex justify-between px-4 pt-3 pb-1 dark:text-base-300">
-				<div class="self-center text-sm font-medium">{$i18n.t('Chat Variables')}</div>
+				<h2 class="self-center text-sm font-medium">{$i18n.t('Chat Variables')}</h2>
 				<button
 					aria-label={$i18n.t('Close')}
 					class="self-center rounded-lg py-1 text-base-500 transition hover:text-base-700 dark:text-base-400 dark:hover:text-base-200 px-0"
@@ -6805,6 +6908,7 @@
 
 <WebSearchConfirmDialog
 	bind:show={showWebSearchConfirm}
+	markdown
 	title={$i18n.t('Use Web Search?')}
 	message={($config?.features?.web_search_confirmation_content ?? '').trim() !== ''
 		? ($config?.features?.web_search_confirmation_content ?? '')
@@ -6835,7 +6939,18 @@
 </DeleteConfirmDialog>
 
 <EventConfirmDialog
+	bind:show={showEmbedConfirmation}
+	title={$i18n.t('Confirm Prompt from Embed')}
+	on:confirm={() => submitHandler(embedPrompt)}
+>
+	<div class="text-sm text-base-500 max-h-60 overflow-auto whitespace-pre-wrap break-words">
+		{embedPrompt}
+	</div>
+</EventConfirmDialog>
+
+<EventConfirmDialog
 	bind:show={showEventConfirmation}
+	markdown
 	title={eventConfirmationTitle}
 	message={eventConfirmationMessage}
 	input={eventConfirmationInput}
@@ -6892,6 +7007,21 @@
 			</div>
 		</EventConfirmDialog>
 	{/key}
+{/if}
+
+{#if !embedded && bridge && $voiceCall}
+	<CallPanel
+		{bridge}
+		bind:callMode
+		bind:files
+		submitPrompt={submitHandler}
+		{stopResponse}
+		modelId={selectedModelIds?.at(0) ?? ''}
+		chatId={$chatId}
+		chatStreaming={streaming}
+		{eventTarget}
+		on:close={endCall}
+	/>
 {/if}
 
 <div
@@ -7108,6 +7238,7 @@
 										: 'z-10'}"
 								>
 									<MessageInput
+										{folderSelector}
 										{selectedMachineId}
 										machineSelectionEnabled={!machineFixed}
 										disabled={!canUseMachine}
@@ -7121,7 +7252,7 @@
 										bind:machineContext
 										{typingUsers}
 										on:typing={(event) => emitTyping(event.detail)}
-										callActive={!!(bridge?.connected || bridge?.connecting)}
+										callActive={callInProgress}
 										callEnabled={!isShared}
 										bind:this={messageInput}
 										history={inputHistory}
@@ -7241,6 +7372,7 @@
 									class="pb-[max(0.5rem,calc(env(safe-area-inset-bottom)/2))] z-10"
 								>
 									<MessageInput
+										{folderSelector}
 										{selectedMachineId}
 										machineSelectionEnabled={!machineFixed}
 										disabled={!canUseMachine}
@@ -7254,7 +7386,7 @@
 										bind:machineContext
 										{typingUsers}
 										on:typing={(event) => emitTyping(event.detail)}
-										callActive={!!(bridge?.connected || bridge?.connecting)}
+										callActive={callInProgress}
 										callEnabled={!isShared}
 										bind:this={messageInput}
 										history={inputHistory}
@@ -7331,6 +7463,7 @@
 									: 'items-center'}"
 							>
 								<Placeholder
+									{folderSelector}
 									onNewFolderChat={() => tabs?.openFeatureTab('chat')}
 									onOpenFiles={(target, path, type) => tabs?.openMachinePath(target, path, type)}
 									bind:folderTabActions
@@ -7346,7 +7479,7 @@
 									chatId={$chatId}
 									{onTemporaryChange}
 									bind:machineContext
-									callActive={!!(bridge?.connected || bridge?.connecting)}
+									callActive={callInProgress}
 									callEnabled={!isShared}
 									bind:selectedModelIdx
 									{history}
@@ -7415,6 +7548,7 @@
 					{getEmbeddedDraft}
 					chatLoading={loading}
 					chatStreaming={streaming}
+					bind:besideItem
 					bind:fullWidth={fullWidthTabs}
 					bind:mainChatActive
 					bind:mainChatStyle
@@ -7452,7 +7586,6 @@
 					tabBarActions={loading || mainTeamId ? undefined : tabBarActions}
 					{machineContext}
 					bind:chatHistory={history}
-					bind:files
 					chatId={$chatId}
 					mainPreviews={previews}
 					bind:this={tabs}
@@ -7461,14 +7594,9 @@
 					modelId={selectedModelIds?.at(0) ?? null}
 					{canOpenChatTab}
 					systemPrompt={params?.system || $settings.system || ''}
-					submitPrompt={submitHandler}
 					onAskFile={askFile}
 					onDraftPrompt={draftPrompt}
-					{stopResponse}
-					{bridge}
-					bind:callMode
 					{showMessage}
-					{eventTarget}
 					{codeInterpreterEnabled}
 				/>
 			{/if}

@@ -5,12 +5,11 @@
 	import { v4 as uuidv4 } from 'uuid';
 	import { onDestroy, getContext, tick, type Snippet } from 'svelte';
 	import { toast } from 'svelte-sonner';
-	import { copyToClipboard } from '$lib/utils';
+	import { copyToClipboard, sanitizeDocument } from '$lib/utils';
 	import { mobile } from '$lib/stores';
 	import Drawer from '$lib/components/common/Drawer.svelte';
 	import ResizableSidePanel from '$lib/components/common/ResizableSidePanel.svelte';
 	import { marked } from 'marked';
-	import DOMPurify from 'dompurify';
 	import { downloadSkillBlob as saveAs } from '$lib/apis/skills';
 	import FileTypeIcon from '$lib/components/chat/FileNav/FileTypeIcon.svelte';
 	import FileEntryRow from '$lib/components/chat/FileNav/FileEntryRow.svelte';
@@ -223,7 +222,7 @@
 		flush();
 		const request = requestId;
 		const document = new DOMParser().parseFromString(
-			DOMPurify.sanitize(await marked.parse(value)),
+			sanitizeDocument(await marked.parse(value)),
 			'text/html'
 		);
 		for (const image of Array.from(document.querySelectorAll('img'))) {
@@ -640,6 +639,8 @@
 	<div
 		class="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-base-0 dark:bg-base-900"
 	>
+		<div class="sr-only" aria-live="polite" aria-atomic="true">{loadError}</div>
+
 		<div class="flex shrink-0 items-center gap-1 px-2.5 py-1.5 text-xs">
 			{#if $mobile}
 				<button
@@ -684,7 +685,7 @@
 				on:click={() => download(selected)}>{$i18n.t('Download')}</button
 			>
 		</div>
-		{#if loadError}<p role="alert" class="p-3 text-red-500">{loadError}</p>
+		{#if loadError}<p class="p-3 text-red-500">{loadError}</p>
 		{:else if loading}<p class="p-3 text-xs">{$i18n.t('Loading...')}</p>
 		{:else if objectUrl}
 			{#if /\.(png|jpe?g|gif|webp|avif)$/i.test(selected)}<img
@@ -704,7 +705,7 @@
 		{:else if preview}
 			<!-- svelte-ignore a11y-click-events-have-key-events a11y-no-static-element-interactions -->
 			<div
-				class="prose dark:prose-invert min-h-0 max-w-none flex-1 overflow-auto p-4"
+				class="prose dark:prose-invert min-h-0 max-w-none flex-1 overflow-auto p-4 contain-paint"
 				on:click={(event) => {
 					const link = (event.target as Element).closest('a[data-skill-path]') as HTMLAnchorElement;
 					if (link) {
@@ -776,6 +777,10 @@
 			if (event.target === event.currentTarget) selectedPaths = new Set();
 		}}
 	>
+		<div class="sr-only" aria-live="polite" aria-atomic="true">
+			{$mobile && !showFileDrawer ? loadError : ''}
+		</div>
+
 		<div class="mb-1 flex w-full items-center">
 			<div class="min-w-0 flex-1">{@render version()}</div>
 			{#if readOnly}
@@ -857,7 +862,7 @@
 			{/if}
 		</div>
 		{#if $mobile && !showFileDrawer && loadError}
-			<p role="alert" class="p-3 text-xs text-red-500">{loadError}</p>
+			<p class="p-3 text-xs text-red-500">{loadError}</p>
 		{/if}
 		{#if selectedPaths.size && !readOnly}<button
 				type="button"

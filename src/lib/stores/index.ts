@@ -65,7 +65,7 @@ export const shortCodesToEmojis = writable(
 		}
 
 		return acc;
-	}, {})
+	}, Object.create(null))
 );
 
 export const TTSWorker = writable(null);
@@ -331,14 +331,10 @@ export const showSettings: Writable<boolean | string | SettingsModalRequest> = w
 export const showChangelog = writable(false);
 
 export const showTabs = writable<
-	| boolean
-	| 'comments'
-	| 'chat'
-	| 'voice'
-	| (CommentTarget & { tab: 'comments'; comment_id?: string })
+	boolean | 'comments' | 'chat' | (CommentTarget & { tab: 'comments'; comment_id?: string })
 >(false);
 export const showEmbeds = writable(false);
-/** A voice call is open in the main chat's voice tab. */
+/** A voice call is open in the main chat's floating call window. */
 export const voiceCall = writable(false);
 export const showFileNav = writable<{
 	machineId: string;
@@ -459,8 +455,8 @@ type Settings = {
 	pinnedModels?: string[];
 	temporaryChatByDefault?: boolean;
 	detectArtifacts?: boolean;
-	/** The tools each artifact may call as this person, by artifact id. */
-	artifactTools?: Record<string, string[]>;
+	/** The version of each artifact that may call its tools as this person, by artifact id. */
+	artifactTools?: Record<string, string | undefined>;
 	/** Home's tiles, in order. */
 	homeWidgets?: HomeWidget[];
 	showUpdateToast?: boolean;
@@ -615,7 +611,7 @@ type Config = {
 	user_count?: number;
 	status: boolean;
 	name: string;
-	version: string;
+	version?: string;
 	default_locale: string;
 	i18n?: I18nOverrides;
 	default_models: string;

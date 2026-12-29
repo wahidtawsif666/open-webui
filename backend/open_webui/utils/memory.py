@@ -11,6 +11,8 @@ from open_webui.models.chats import Chat, Chats
 from open_webui.models.config import Config
 from open_webui.models.folders import Folder, FolderModel, Folders
 from open_webui.models.memories import Memories
+from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT
+from open_webui.retrieval.vector.main import SearchResult
 from open_webui.utils.access_control import has_permission
 from open_webui.utils.access_control.folders import has_folder_access
 from open_webui.utils.auth import get_verified_user_by_id
@@ -22,6 +24,7 @@ log = logging.getLogger(__name__)
 
 MEMORY_CONTEXT_OPEN = '<memory_context>'
 MEMORY_CONTEXT_CLOSE = '</memory_context>'
+MAX_MEMORY_PATH_LENGTH = 1024
 
 
 def clean_memory_content(content: str | None) -> str:
@@ -32,6 +35,8 @@ def clean_memory_content(content: str | None) -> str:
 
 
 def clean_memory_path(path: str | None) -> str | None:
+    if len(path or '') > MAX_MEMORY_PATH_LENGTH:
+        raise HTTPException(status_code=400, detail='Invalid memory path')
     value = re.sub(r'/+', '/', (path or '').strip().strip('/'))
     if not value:
         return None
@@ -42,7 +47,6 @@ def clean_memory_path(path: str | None) -> str | None:
 
 
 def memory_vector_text(content: str, path: str | None = None) -> str:
-    path = clean_memory_path(path)
     return f'{path}\n{content}' if path else content
 
 
@@ -64,8 +68,6 @@ def _path_rank(memory_path: str | None, lookup_path: str | None) -> tuple | None
     if not lookup_path:
         return None
 
-    memory_path = clean_memory_path(memory_path)
-    lookup_path = clean_memory_path(lookup_path)
     if not memory_path or not lookup_path:
         return None
 
@@ -90,10 +92,9 @@ def _path_rank(memory_path: str | None, lookup_path: str | None) -> tuple | None
 
 
 def _memory_matches_query(memory, query: str) -> bool:
-    value = query.strip().lower()
-    if not value:
+    if not query:
         return True
-    return value in (memory.content or '').lower() or value in (memory.path or '').lower()
+    return query in (memory.content or '').lower() or query in (memory.path or '').lower()
 
 
 def search_memory_rows(
@@ -111,7 +112,7 @@ def search_memory_rows(
     if memory_type != 'all':
         rows = [memory for memory in rows if memory.type == memory_type]
 
-    query = (query or '').strip()
+    query = (query or '').strip().lower()
     lookup_path = clean_memory_path(path)
     if lookup_path:
         basename = _path_parts(lookup_path)[-1] if _path_parts(lookup_path) else lookup_path
@@ -142,6 +143,7 @@ def list_memory_path_groups(
     memory_type: str = 'all',
     limit: int = 100,
 ) -> dict:
+    query = query.strip().lower()
     rows = [
         memory
         for memory in (memories or [])
@@ -242,7 +244,7 @@ def memory_path_hints(query: str, memories: list, limit: int = 6) -> list[str]:
     hints: list[str] = []
     for memory in sorted(memories or [], key=lambda item: (item.path or '', item.content or '', item.id or '')):
         path = memory.path
-        if not path or path in hints:
+        if not path or len(path) > MAX_MEMORY_PATH_LENGTH or path in hints:
             continue
         parts = _path_parts(path)
         last = parts[-1] if parts else path
@@ -355,6 +357,55 @@ def _render_memory_parts(parts: list[tuple[str, list[str]]], limit: int) -> str:
     return '\n\n'.join(rendered_parts)
 
 
+async def search_memory_vectors(request, query: str, memories: list, user, limit: int | None = 1) -> SearchResult:
+    """Rank the given memories by similarity to the query."""
+    visible_ids = {memory.id for memory in memories}
+    # Folder memories are in the collections of whoever added them.
+    sources = {(memory.user_id, memory.folder_id) for memory in memories}
+
+    vector = await request.app.state.EMBEDDING_FUNCTION(
+        query, prefix=await Config.get('rag.embedding_query_prefix'), user=user
+    )
+
+    results = await asyncio.gather(
+        *(
+            ASYNC_VECTOR_DB_CLIENT.search(
+                collection_name=f'user-memory-{memory_user_id}',
+                vectors=[vector],
+                filter={'folder_id': folder_id} if folder_id else None,
+                limit=limit,
+            )
+            for memory_user_id, folder_id in sources
+        ),
+        return_exceptions=True,
+    )
+
+    # Apply the RAG relevance threshold; top-K results can include unrelated memories.
+    relevance_threshold = await Config.get('rag.relevance_threshold', 0.0)
+    matches = {}
+    for result in results:
+        if isinstance(result, HTTPException):
+            raise result
+        if isinstance(result, Exception):
+            log.error(f'Memory search failed: {result}')
+            continue
+        if not result or not result.ids or not result.ids[0]:
+            continue
+        for id, document, metadata, score in zip(
+            result.ids[0], result.documents[0], result.metadatas[0], result.distances[0]
+        ):
+            if id in visible_ids and (relevance_threshold <= 0.0 or score >= relevance_threshold):
+                matches[id] = (document, metadata, score)
+
+    ranked = sorted(matches.items(), key=lambda match: match[1][2], reverse=True)
+    return SearchResult(
+        ids=[[id for id, _ in ranked]],
+        documents=[[document for _, (document, _, _) in ranked]],
+        metadatas=[[metadata for _, (_, metadata, _) in ranked]],
+        distances=[[score for _, (_, _, score) in ranked]],
+    )
+
+
 async def recall_memories(
     request, messages: list[dict], user, model: dict | None = None, sent: str = '', folder: FolderModel | None = None
 ) -> str:
@@ -386,17 +437,6 @@ async def recall_memories(
         await Memories.get_chat_memories(user.id, folder.id if folder else None, folder_only=is_folder_only(folder))
         or []
     )
-    memories_by_id = {memory.id: memory for memory in memories}
-    results = None
-    try:
-        from open_webui.routers.memories import QueryMemoryForm, query_memory
-
-        # Other folders' memories are dropped below, so ask for more than are kept.
-        results = await query_memory(
-            request, QueryMemoryForm(content=query, k=16, folder_id=folder.id if folder else None), user
-        )
-    except Exception as e:
-        log.debug(e)
 
     sections = {'user': [], 'folder': [], 'neighborhood': [], 'context': []}
     seen_ids = set()
@@ -420,12 +460,18 @@ async def recall_memories(
             seen_ids.add(memory.id)
             sections['neighborhood'].append(memory_label(memory))
 
-    for memory_id in results.ids[0] if results else []:
-        memory = memories_by_id.get(memory_id)
-        if not memory or memory_id in seen_ids:
-            continue
-        seen_ids.add(memory_id)
-        sections['context'].append(memory_label(memory))
+    unsent = {
+        memory.id: memory
+        for memory in memories
+        if memory.id not in seen_ids and f'- {memory_label(memory)}\n' not in sent
+    }
+    if unsent:
+        try:
+            # Other folders' memories are dropped from the matches, so ask for more than are kept.
+            results = await search_memory_vectors(request, query, list(unsent.values()), user, limit=16)
+            sections['context'] = [memory_label(unsent[memory_id]) for memory_id in results.ids[0]]
+        except Exception as e:
+            log.debug(e)
 
     parts = []
     for title, key in (

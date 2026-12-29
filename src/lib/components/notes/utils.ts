@@ -1,15 +1,14 @@
 import { getAccessToken } from '$lib/stores/session';
-import DOMPurify from 'dompurify';
 import { toast } from 'svelte-sonner';
 
 import { createNewNote } from '$lib/apis/notes';
-import { getTimeRange } from '$lib/utils';
+import { getTimeRange, sanitizeDocument } from '$lib/utils';
 import { saveElementPdf } from '$lib/utils/pdf';
 import { safeImageUrl } from '$lib/utils/safeImageUrl';
-import { marked } from 'marked';
 // @ts-expect-error The installed file-saver package has no type declarations.
 import fileSaver from 'file-saver';
 import type { NoteContent, NotePage, NotePageOperation } from '$lib/apis/notes';
+import { noteMarkdownToHtml } from './markdown';
 
 export const downloadNote = async (
 	note: { title: string; data: { pages?: NotePage[]; content: NoteContent; files?: any[] } },
@@ -48,7 +47,7 @@ export const downloadNote = async (
 		.map((page) => {
 			const heading = document.createElement('h2');
 			heading.textContent = paths.get(page.id) ?? page.title;
-			return `<section data-note-page>${selected.length > 1 ? heading.outerHTML : ''}${page.content.html || marked.parse(page.content.md || '')}</section>`;
+			return `<section data-note-page>${selected.length > 1 ? heading.outerHTML : ''}${page.content.html || noteMarkdownToHtml(page.content.md || '')}</section>`;
 		})
 		.join('');
 	await downloadPdf({
@@ -67,7 +66,7 @@ export const downloadPdf = async (note) => {
 	const virtualHeight = 1400; // Fixed height (adjust as needed)
 
 	// STEP 1. Get a DOM node to render
-	const html = DOMPurify.sanitize(note.data?.content?.html ?? '');
+	const html = sanitizeDocument(note.data?.content?.html ?? '');
 	const isDarkMode = document.documentElement.classList.contains('dark');
 
 	let node;
@@ -106,6 +105,7 @@ export const downloadPdf = async (note) => {
 		node.classList.add('dark:text-base-0');
 		node.style.width = `${virtualWidth}px`;
 		node.style.position = 'absolute';
+		node.style.contain = 'paint';
 		node.style.left = '-9999px';
 		node.style.height = 'auto';
 		node.style.padding = '40px 40px';
@@ -170,7 +170,7 @@ export const createNoteHandler = async (
 		data: {
 			content: {
 				json: null,
-				html: html || md || '',
+				html: html || noteMarkdownToHtml(md || ''),
 				md: md || ''
 			}
 		},

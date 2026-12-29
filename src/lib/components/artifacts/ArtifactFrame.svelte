@@ -37,6 +37,7 @@
 		type ArtifactView
 	} from '$lib/apis/artifacts';
 	import { updateUserSettings } from '$lib/apis/users';
+	import { toast } from 'svelte-sonner';
 	import ConfirmDialog from '$lib/components/common/ConfirmDialog.svelte';
 	import Spinner from '$lib/components/common/Spinner.svelte';
 
@@ -45,6 +46,8 @@
 	export let versionId: string | null = null;
 	/** Shown as a widget on Home: its compact page, without questions of its own. */
 	export let widget = false;
+	/** Shown among other things, as on a canvas: the full page, which doesn't ask to use tools by itself. */
+	export let embedded = false;
 	/** A widget was clicked where it has nothing to use. */
 	export let onOpen: () => void = () => {};
 	/** The page's tools are known, so it can be asked about. */
@@ -99,6 +102,7 @@
 		try {
 			const next = await viewArtifact(getAccessToken(), artifact.id, id ?? undefined);
 			if (closed || current !== opening) return;
+			answer?.(false);
 			approving = null;
 			picturing = null;
 			called = false;
@@ -106,6 +110,15 @@
 			port = null;
 			state = next.state;
 			view = next;
+			const approvedId = $settings?.artifactTools?.[artifact.id];
+			if (!id && next.approved !== (approvedId === next.version_id))
+				settings.set({
+					...$settings,
+					artifactTools: {
+						...$settings?.artifactTools,
+						[artifact.id]: next.approved ? next.version_id : undefined
+					}
+				});
 			onReady();
 		} catch (e) {
 			view = null;
@@ -142,39 +155,47 @@
 		return asked;
 	};
 
-	const isApproved = (name: string) =>
-		($settings?.artifactTools?.[artifact.id] ?? []).includes(name);
+	const isApproved = (view: ArtifactView) =>
+		view.approved || $settings?.artifactTools?.[artifact.id] === view.version_id;
 
-	const approve = (tools: ArtifactView['tools']) =>
+	const approve = (view: ArtifactView) =>
 		(approving ??= (async () => {
-			const accepted = await ask({ title: $i18n.t('Let this artifact use your tools?'), tools });
+			const accepted = await ask({
+				title: $i18n.t('Let this artifact use your tools?'),
+				tools: view.tools
+			});
 			if (accepted) {
-				const artifactTools = {
-					...$settings?.artifactTools,
-					[artifact.id]: tools.map((tool) => tool.name)
-				};
+				// The server refuses calls until this is saved, so the page counts as allowed only after it.
+				const artifactTools = { ...$settings?.artifactTools, [artifact.id]: view.version_id };
+				const saved = await updateUserSettings(getAccessToken(), { ui: { artifactTools } }).catch(
+					() => null
+				);
+				if (!saved) {
+					approving = null;
+					toast.error($i18n.t('Failed to save settings'));
+					return false;
+				}
 				settings.set({ ...$settings, artifactTools });
-				await updateUserSettings(getAccessToken(), { ui: { artifactTools } }).catch(console.error);
 			}
 			return accepted;
 		})());
 
 	/** Ask now about tools this person has not allowed yet, as when adding the widget. */
 	export const allowTools = async () => {
-		const tools = view?.tools ?? [];
-		if (tools.every((tool) => isApproved(tool.name))) return;
+		if (versionId || !view?.tools.length || isApproved(view)) return;
 		approving = null;
 		// A widget's calls have failed by now, so it starts over.
-		if ((await approve(tools)) && widget) await load(versionId);
+		if ((await approve(view)) && widget) await load(versionId);
 	};
 
 	const call = async (name: string, args: Record<string, unknown>) => {
 		const tools = view?.tools ?? [];
 		const tool = tools.find((tool) => tool.name === name);
-		if (!tool) throw new Error(`This artifact may not call "${name}".`);
+		if (!view || !tool) throw new Error(`This artifact may not call "${name}".`);
 		if (versionId) throw new Error('An earlier version cannot call tools.');
-		if (widget && !isApproved(name)) throw new Error('Open this artifact to allow its tools.');
-		if (!isApproved(name) && !(await approve(tools)))
+		if ((widget || embedded) && !isApproved(view))
+			throw new Error('Open this artifact to allow its tools.');
+		if (!isApproved(view) && !(await approve(view)))
 			throw new Error('The tools of this artifact were not allowed.');
 		if (
 			!tool.read_only &&
@@ -222,6 +243,7 @@
 	const requestPreview = () => {
 		if (
 			widget ||
+			embedded ||
 			versionId ||
 			called ||
 			!artifact.write_access ||
@@ -239,10 +261,31 @@
 		await updateArtifactPreview(getAccessToken(), artifact.id, version, image).catch(console.error);
 	};
 
+	// Nothing outside can see into the page, so a picture of what is around it needs one from the page.
+	let drawn: ((image: Blob | null) => void) | null = null;
+	const requestPicture = () =>
+		port?.postMessage({ type: 'preview', width: frame.clientWidth, height: frame.clientHeight });
+
+	/** The page as it looks now, or null when it can't be drawn. */
+	export const draw = () =>
+		new Promise<Blob | null>((resolve) => {
+			drawn?.(null);
+			const timeout = setTimeout(() => drawn?.(null), 5000);
+			drawn = (image) => {
+				clearTimeout(timeout);
+				drawn = null;
+				resolve(image);
+			};
+			requestPicture();
+		});
+
 	const onPageMessage = async ({ data }: MessageEvent, from: MessagePort) => {
 		const { id, type } = data ?? {};
 		if (type === 'open') return onOpen();
-		if (type === 'preview') return savePreview(data.image);
+		if (type === 'preview')
+			return drawn
+				? drawn(data.image instanceof Blob ? data.image : null)
+				: savePreview(data.image);
 		try {
 			let value: unknown = null;
 			if (type === 'set') await set(String(data.key), data.value);
@@ -272,7 +315,8 @@
 		port = channel.port1;
 		port.onmessage = (message) => onPageMessage(message, channel.port1);
 		page.postMessage({ type: 'artifact:connected', state }, '*', [channel.port2]);
-		requestPreview();
+		if (drawn) requestPicture();
+		else requestPreview();
 		loadFonts()
 			.then((fonts) => channel.port1.postMessage({ type: 'fonts', fonts }))
 			.catch(console.error);
@@ -316,6 +360,7 @@
 	onDestroy(() => {
 		closed = true;
 		answer?.(false);
+		drawn?.(null);
 		port?.close();
 		window.removeEventListener('message', onMessage);
 		themeObserver.disconnect();
@@ -362,6 +407,9 @@
 >
 	{#if question?.tools}
 		<div class="space-y-2 text-sm text-base-500">
+			{#if typeof $settings?.artifactTools?.[artifact.id] === 'string'}
+				<p>{$i18n.t('This artifact has changed since you allowed it.')}</p>
+			{/if}
 			<p>{$i18n.t('It will use these as you, with your accounts:')}</p>
 			<ul class="space-y-1">
 				{#each question.tools as tool (tool.name)}
@@ -373,12 +421,13 @@
 					</li>
 				{/each}
 			</ul>
-			<p>
-				{$i18n.t(
-					'{{name}} and anyone else who can edit this artifact can change what it does with the results.',
-					{ name: artifact.user?.name ?? $i18n.t('Deleted User') }
-				)}
-			</p>
+			{#if artifact.write_access}
+				<p>
+					{$i18n.t(
+						'Everyone who can open this artifact can read what it saves, which can include results of these tools.'
+					)}
+				</p>
+			{/if}
 		</div>
 	{:else}
 		<pre class="text-sm break-words whitespace-pre-wrap">{question?.text ?? ''}</pre>

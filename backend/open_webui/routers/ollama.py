@@ -32,11 +32,11 @@ from open_webui.models.groups import Groups
 from open_webui.models.models import Models
 from open_webui.models.users import UserModel
 from open_webui.socket.utils import RedisDict
-from open_webui.utils.access_control import check_model_access, get_model_info
+from open_webui.utils.access_control import check_model_access, get_model_info, resolve_model_id
 from open_webui.utils.audit import set_audit_model
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.utils.cache import cached
-from open_webui.utils.headers import get_headers_and_cookies
+from open_webui.utils.headers import STRIPPED_HOST_HEADERS, get_headers_and_cookies
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import calculate_sha256
 from open_webui.utils.model_ids import strip_provider_model_prefix
@@ -44,6 +44,7 @@ from open_webui.utils.payload import (
     apply_model_params_to_body_ollama,
     apply_model_params_to_body_openai,
     apply_system_prompt_to_body,
+    normalize_payload_keys,
 )
 from open_webui.utils.session_pool import cleanup_response, get_client_timeout, get_session, stream_wrapper
 from pydantic import BaseModel, ConfigDict, validator
@@ -56,13 +57,15 @@ log = logging.getLogger(__name__)
 # clients to attempt decompression of an already-decoded payload, resulting
 # in ZlibError.  See https://github.com/aio-libs/aiohttp/issues/4462.
 # Also drop server and date: uvicorn adds its own and forwarding both duplicates them.
-_STRIP_PROXY_HEADERS = frozenset({'content-encoding', 'content-length', 'transfer-encoding', 'server', 'date'})
+_STRIP_PROXY_HEADERS = frozenset(
+    {'content-encoding', 'content-length', 'transfer-encoding', 'server', 'date', *STRIPPED_HOST_HEADERS}
+)
 _MODEL_LIST_TIMEOUT = aiohttp.ClientTimeout(total=AIOHTTP_CLIENT_TIMEOUT_MODEL_LIST)
 BASE_MODELS_CACHE_KEY = f'{REDIS_KEY_PREFIX}:models:base'
 
 
 def _clean_proxy_headers(raw_headers) -> dict:
-    """Return a copy of *raw_headers* without the encoding, server and date headers."""
+    """Return a copy of *raw_headers* without the _STRIP_PROXY_HEADERS entries."""
     return {k: v for k, v in raw_headers.items() if k.lower() not in _STRIP_PROXY_HEADERS}
 
 
@@ -95,7 +98,7 @@ async def send_request(
     url: str,
     method: str = 'POST',
     *,
-    payload: Union[str, bytes | None] = None,
+    payload: dict | None = None,
     key: str | None = None,
     user: UserModel = None,
     stream: bool = False,
@@ -116,7 +119,7 @@ async def send_request(
         r = await session.request(
             method,
             url,
-            data=payload,
+            data=JSONCodec.dumps(normalize_payload_keys(payload)) if payload is not None else None,
             headers=headers,
             cookies=cookies,
             ssl=AIOHTTP_CLIENT_SESSION_SSL,
@@ -264,6 +267,8 @@ async def verify_connection(
                 raise Exception(detail)
 
             return await r.json(loads=JSONCodec.loads)
+    except aiohttp.RedirectClientError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
     except aiohttp.ClientError as exc:
         log.exception(f'Client error: {exc}')
         raise HTTPException(status_code=500, detail=ERROR_MESSAGES.SERVER_CONNECTION_ERROR)
@@ -506,7 +511,7 @@ async def get_ollama_tags(
         )
 
     if user.role == 'user' and not BYPASS_MODEL_ACCESS_CONTROL:
-        result['models'] = await get_filtered_models(result, user)
+        result = {**result, 'models': await get_filtered_models(result, user)}
 
     return result
 
@@ -648,7 +653,7 @@ async def unload_model(
         try:
             res = await send_request(
                 f'{url}/api/generate',
-                payload=JSONCodec.dumps(payload),
+                payload=payload,
                 key=key,
                 user=user,
                 api_config=api_config,
@@ -690,7 +695,7 @@ async def pull_model(
     # Admins may pull from any registry
     return await send_request(
         f'{url}/api/pull',
-        payload=JSONCodec.dumps({**form_data, 'insecure': True}),
+        payload={**form_data, 'insecure': True},
         key=key,
         user=user,
         stream=True,
@@ -735,7 +740,7 @@ async def push_model(
 
     return await send_request(
         f'{url}/api/push',
-        payload=form_data.model_dump_json(exclude_none=True).encode(),
+        payload=form_data.model_dump(exclude_none=True),
         key=key,
         user=user,
         stream=True,
@@ -770,7 +775,7 @@ async def create_model(
 
     return await send_request(
         f'{url}/api/create',
-        payload=form_data.model_dump_json(exclude_none=True).encode(),
+        payload=form_data.model_dump(exclude_none=True),
         key=key,
         user=user,
         stream=True,
@@ -814,7 +819,7 @@ async def copy_model(
 
     await send_request(
         f'{url}/api/copy',
-        payload=form_data.model_dump_json(exclude_none=True).encode(),
+        payload=form_data.model_dump(exclude_none=True),
         key=key,
         user=user,
         api_config=api_config,
@@ -864,7 +869,7 @@ async def delete_model(
     await send_request(
         f'{url}/api/delete',
         'DELETE',
-        payload=JSONCodec.dumps(payload),
+        payload=payload,
         key=key,
         user=user,
         api_config=api_config,
@@ -900,7 +905,7 @@ async def show_model_info(
     model = payload.get('model')
 
     if url_idx is None:
-        await check_model_access(user, await get_model_info(request, model), BYPASS_MODEL_ACCESS_CONTROL)
+        model = payload['model'] = await resolve_model_id(request, user, model)
 
         await get_all_models(request, user=user)
         models = request.app.state.OLLAMA_MODELS
@@ -914,11 +919,11 @@ async def show_model_info(
     prefix_id = api_config.get('prefix_id')
     payload['model'] = strip_provider_model_prefix(payload['model'], prefix_id)
     if isinstance(payload.get('name'), str):
-        payload['name'] = strip_provider_model_prefix(payload['name'], prefix_id)
+        payload['name'] = payload['model']
 
     return await send_request(
         f'{url}/api/show',
-        payload=JSONCodec.dumps(payload),
+        payload=payload,
         key=key,
         user=user,
         api_config=api_config,
@@ -951,7 +956,7 @@ async def embed(
 
     log.debug('generate_ollama_batch_embeddings %s', form_data)
     set_audit_model(form_data.model)
-    await check_model_access(user, await get_model_info(request, form_data.model), BYPASS_MODEL_ACCESS_CONTROL)
+    form_data.model = await resolve_model_id(request, user, form_data.model)
     await validate_ollama_backend_idx(request, form_data.model, url_idx, user)
 
     if url_idx is None:
@@ -974,7 +979,7 @@ async def embed(
 
     return await send_request(
         f'{url}/api/embed',
-        payload=form_data.model_dump_json(exclude_none=True).encode(),
+        payload=form_data.model_dump(exclude_none=True),
         key=key,
         user=user,
         api_config=api_config,
@@ -1005,7 +1010,7 @@ async def embeddings(
 
     log.debug('generate_ollama_embeddings %s', form_data)
     set_audit_model(form_data.model)
-    await check_model_access(user, await get_model_info(request, form_data.model), BYPASS_MODEL_ACCESS_CONTROL)
+    form_data.model = await resolve_model_id(request, user, form_data.model)
     await validate_ollama_backend_idx(request, form_data.model, url_idx, user)
 
     if url_idx is None:
@@ -1028,7 +1033,7 @@ async def embeddings(
 
     return await send_request(
         f'{url}/api/embeddings',
-        payload=form_data.model_dump_json(exclude_none=True).encode(),
+        payload=form_data.model_dump(exclude_none=True),
         key=key,
         user=user,
         api_config=api_config,
@@ -1066,7 +1071,7 @@ async def generate_completion(
         raise HTTPException(status_code=503, detail=ERROR_MESSAGES.OLLAMA_API_DISABLED)
 
     set_audit_model(form_data.model)
-    await check_model_access(user, await get_model_info(request, form_data.model), BYPASS_MODEL_ACCESS_CONTROL)
+    form_data.model = await resolve_model_id(request, user, form_data.model)
     await validate_ollama_backend_idx(request, form_data.model, url_idx, user)
 
     if url_idx is None:
@@ -1086,7 +1091,7 @@ async def generate_completion(
 
     return await send_request(
         f'{url}/api/generate',
-        payload=form_data.model_dump_json(exclude_none=True).encode(),
+        payload=form_data.model_dump(exclude_none=True),
         key=get_api_key(url_idx, url, api_configs),
         user=user,
         stream=True,
@@ -1222,7 +1227,7 @@ async def generate_chat_completion(
 
     return await send_request(
         f'{url}/api/chat',
-        payload=JSONCodec.dumps(payload),
+        payload=payload,
         key=get_api_key(url_idx, url, api_configs),
         user=user,
         stream=form_data.stream,
@@ -1315,7 +1320,7 @@ async def generate_openai_completion(
 
     return await send_request(
         f'{url}/v1/completions',
-        payload=JSONCodec.dumps(payload),
+        payload=payload,
         key=get_api_key(url_idx, url, api_configs),
         user=user,
         stream=payload.get('stream', False),
@@ -1367,7 +1372,7 @@ async def generate_openai_embeddings(
 
     return await send_request(
         f'{url}/v1/embeddings',
-        payload=JSONCodec.dumps(payload),
+        payload=payload,
         key=get_api_key(url_idx, url, (await Config.get('ollama.api_configs', {}))),
         user=user,
         metadata=metadata,
@@ -1422,7 +1427,7 @@ async def generate_openai_chat_completion(
 
     return await send_request(
         f'{url}/v1/chat/completions',
-        payload=JSONCodec.dumps(payload),
+        payload=payload,
         key=get_api_key(url_idx, url, api_configs),
         user=user,
         stream=payload.get('stream', False),
@@ -1475,7 +1480,7 @@ async def generate_anthropic_messages(
 
     return await send_request(
         f'{url}/v1/messages',
-        payload=JSONCodec.dumps(payload),
+        payload=payload,
         key=get_api_key(url_idx, url, api_configs),
         user=user,
         stream=payload.get('stream', False),
@@ -1534,7 +1539,7 @@ async def generate_responses(
 
     return await send_request(
         f'{url}/v1/responses',
-        payload=JSONCodec.dumps(payload),
+        payload=payload,
         key=get_api_key(url_idx, url, api_configs),
         user=user,
         stream=payload.get('stream', False),
@@ -1641,6 +1646,7 @@ async def download_file_stream(
                 file_url,
                 headers=headers,
                 ssl=AIOHTTP_CLIENT_SESSION_SSL,
+                trace_request_ctx={'allow_other_hosts': True},
                 timeout=get_client_timeout(stream=True),
             ) as response:
                 if response.status == 416 and current_size > 0:

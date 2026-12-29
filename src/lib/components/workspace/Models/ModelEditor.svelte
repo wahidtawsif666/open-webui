@@ -350,8 +350,8 @@
 		const variables = extractInputVariables(prompt);
 		const warnings: string[] = [];
 		const seenDefinitions: Record<string, string> = {};
-		const typedRegex = /{{\s*chat\.variables\.([a-zA-Z0-9_.-]+)\s*\|\s*([^}]*)\s*}}/g;
-		const typedUserRegex = /{{\s*user\.variables\.([a-zA-Z0-9_.-]+)\s*\|\s*([^}]*)\s*}}/g;
+		const typedRegex = /{{\s*chat\.variables\.([a-zA-Z0-9_.-]+)\s*\|([^{}]*)}}/g;
+		const typedUserRegex = /{{\s*user\.variables\.([a-zA-Z0-9_.-]+)\s*\|([^{}]*)}}/g;
 
 		for (const match of prompt.matchAll(typedRegex)) {
 			const key = match[1];
@@ -1421,6 +1421,7 @@
 
 									{#if editingLocale}
 										<Textarea
+											ariaLabel={$i18n.t('Description')}
 											className="w-full resize-none overflow-y-hidden bg-transparent py-1 text-[0.8125rem] outline-hidden placeholder:text-base-300 dark:placeholder:text-base-700 font-normal text-base-900 dark:text-base-100"
 											placeholder={info.meta.description ||
 												$i18n.t('Add a short description about what this model does')}
@@ -1434,6 +1435,7 @@
 										/>
 									{:else if enableDescription}
 										<Textarea
+											ariaLabel={$i18n.t('Description')}
 											className="w-full resize-none overflow-y-hidden bg-transparent py-1 text-[0.8125rem] outline-hidden placeholder:text-base-300 dark:placeholder:text-base-700 font-normal text-base-900 dark:text-base-100"
 											placeholder={$i18n.t('Add a short description about what this model does')}
 											minSize={32}

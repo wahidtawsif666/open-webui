@@ -125,6 +125,8 @@
 	role="region"
 	aria-label={$i18n.t('Compare')}
 >
+	<div class="sr-only" aria-live="polite" aria-atomic="true">{error}</div>
+
 	<div class="flex shrink-0 flex-wrap items-center gap-3 px-5 pt-4 pb-2">
 		<h2 class="min-w-0 flex-1 font-medium text-base-900 dark:text-base-100">
 			{$i18n.t('Compare files')}
@@ -169,9 +171,10 @@
 				<DropdownMenu className="min-w-[9.375rem] z-[9999999] font-normal">
 					{#each ['unified', 'split'] as value}
 						<button
+							role="menuitemradio"
+							aria-checked={mode === value}
 							type="button"
 							class="select-none font-normal transition"
-							aria-pressed={mode === value}
 							on:click={() => setMode(value as 'unified' | 'split')}
 						>
 							<Icon
@@ -187,9 +190,10 @@
 					{/each}
 					<hr class="border-base-100 dark:border-base-800" />
 					<button
+						role="menuitemcheckbox"
+						aria-checked={ignoreWhitespace}
 						type="button"
 						class="select-none font-normal transition"
-						aria-pressed={ignoreWhitespace}
 						on:click={() => {
 							ignoreWhitespace = !ignoreWhitespace;
 							whitespaceChanged();
@@ -220,7 +224,7 @@
 			<Spinner className="size-3" />{$i18n.t('Extracting text and comparing…')}
 		</div>
 	{:else if error}
-		<div class="flex flex-1 flex-col items-center justify-center p-4 text-center" role="alert">
+		<div class="flex flex-1 flex-col items-center justify-center p-4 text-center">
 			<p class="break-words">{error}</p>
 			<button class="control mt-2" on:click={run}>{$i18n.t('Retry')}</button>
 		</div>

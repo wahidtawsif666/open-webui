@@ -9,7 +9,7 @@
 	import ToolOutputFile from './ToolOutputFile.svelte';
 	import VisualizationToolCall from './VisualizationToolCall.svelte';
 	import { resolveChatMessageToolCall } from '$lib/apis/chats';
-	import { settings } from '$lib/stores';
+	import { selectedMachineId, settings } from '$lib/stores';
 	import { toast } from 'svelte-sonner';
 
 	import Markdown from './Markdown.svelte';
@@ -54,6 +54,13 @@
 	const i18n = getContext<typeof import('$lib/i18n').default>('i18n');
 	const getDetailTitle = (detailToken: OutputDetailToken): any => detailToken.summary;
 	const getDetailAttributes = (detailToken: OutputDetailToken): any => detailToken.attributes;
+	const getDetailContent = (detailToken: OutputDetailToken): string =>
+		detailToken.attributes?.type === 'reasoning'
+			? detailToken.text
+					.split('\n')
+					.map((line) => (line.startsWith('>') ? line : `> ${line}`))
+					.join('\n')
+			: detailToken.text;
 	const stepsTitle: any = '';
 	let resolvingCallId = '';
 
@@ -228,7 +235,7 @@
 										id={`${id}-${displayItem.id}-${detailIndex}-detail`}
 										{chatId}
 										{messageId}
-										content={detailToken.text}
+										content={getDetailContent(detailToken)}
 										done={done || detailToken.attributes?.done === 'true'}
 										{allowEmbeds}
 										{save}
@@ -256,7 +263,22 @@
 		</ConsecutiveDetailsGroup>
 	{:else if displayItem.type === 'file'}
 		{#if displayItem.item?.displayed || ($settings?.machineFileDisplay ?? $settings?.terminalFileDisplay) === 'inline'}
-			<ToolOutputFile item={displayItem.item} {chatId} modelId={model?.id ?? null} />
+			<ToolOutputFile item={displayItem.item} {chatId} modelId={model?.id ?? null} {allowEmbeds} />
+		{:else}
+			{@const path = String(displayItem.item.full_path || displayItem.item.path)}
+			<!-- The file can only be opened while its machine is selected. -->
+			<div
+				class="my-1.5 max-w-full inert:opacity-50"
+				inert={displayItem.item.machine_selector !== $selectedMachineId}
+			>
+				<FileItem
+					item={{ type: 'filesystem', path }}
+					name={String(displayItem.item.name || path.split('/').at(-1))}
+					type="filesystem"
+					size={0}
+					small={true}
+				/>
+			</div>
 		{/if}
 	{:else if displayItem.type === 'resource'}
 		<div class="my-1.5 max-w-full">
@@ -346,7 +368,7 @@
 							id={`${id}-${displayItem.id}-detail`}
 							{chatId}
 							{messageId}
-							content={detailToken.text}
+							content={getDetailContent(detailToken)}
 							done={done || detailToken.attributes?.done === 'true'}
 							{allowEmbeds}
 							{save}

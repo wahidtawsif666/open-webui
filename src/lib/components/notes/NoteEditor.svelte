@@ -2,7 +2,7 @@
 	import { getAccessToken } from '$lib/stores/session';
 	import { updateFolderChatLists } from '$lib/stores/folderStates';
 	import { closeChatTabs } from '$lib/stores/chatViewStates';
-	import { getPageContext, onTabLeave } from '$lib/utils/page';
+	import { getPageContext, onTabAttach, onTabLeave } from '$lib/utils/page';
 	import type { AppLayoutContext } from '$lib/types';
 	const { goto, url: pageUrl, tab: pageTab } = getPageContext();
 
@@ -243,9 +243,10 @@
 		});
 	}
 
-	async function flushActivePage() {
+	async function flushActivePage(leaving = false) {
 		while (pendingFileUploads.size) await Promise.all([...pendingFileUploads]);
-		if (note?.write_access && inputElement) await inputElement.flush();
+		if (note?.write_access && inputElement && (!leaving || editor?.isEditable))
+			await inputElement.flush();
 		if (debounceTimeout || titleInputFocused) {
 			if (debounceTimeout) clearTimeout(debounceTimeout);
 			debounceTimeout = null;
@@ -259,7 +260,7 @@
 		url.searchParams.set('page', pageId);
 		try {
 			pageBusy = true;
-			await flushActivePage();
+			await flushActivePage(true);
 			await goto(url.pathname + url.search, { noScroll: true, keepFocus: true });
 		} catch (error) {
 			toast.error(String(error));
@@ -567,8 +568,10 @@
 			let targetJson = target.content.json;
 			if (!targetJson) {
 				// A page written as Markdown elsewhere has no editor JSON yet: parse it like the editor would.
-				const element = document.createElement('div');
-				element.innerHTML = target.content.html || noteMarkdownToHtml(target.content.md ?? '');
+				const element = new DOMParser().parseFromString(
+					target.content.html || noteMarkdownToHtml(target.content.md ?? ''),
+					'text/html'
+				).body;
 				targetJson = PMDOMParser.fromSchema(editor.schema).parse(element).toJSON();
 			}
 			const json = {
@@ -820,6 +823,17 @@
 		noteChatExpanded || noteChatHovered || noteChatEngaged || noteChatPrompt.trim() !== '';
 	// The chat composer records audio; in a note chat it lands in the note instead of the message.
 	$: noteAudioHandler = note?.write_access ? (file: File) => inputFileHandler(file) : null;
+	const insertToNote = (content: string) => {
+		if (!editor || editor.isDestroyed) return;
+		if (showSource) {
+			const base = sourceText.replace(/\n+$/, '');
+			sourceText = base ? `${base}\n\n${content}` : content;
+			editor.commands.setContent(noteMarkdownToHtml(sourceText));
+			return;
+		}
+		editor.commands.insertContent(noteMarkdownToHtml(content));
+		inputElement?.focus();
+	};
 	// Opening a note lands in its body; the docked chat composer no longer takes focus.
 	let focusedNoteId = '';
 	const focusOpenedNote = (instance) => {
@@ -954,7 +968,7 @@
 	const flushBeforeLeave = async () => {
 		if (!note || !inputElement || loading || pageBusy) return;
 		try {
-			await flushActivePage();
+			await flushActivePage(true);
 		} catch (error) {
 			toast.error(String(error));
 			throw error;
@@ -962,6 +976,7 @@
 	};
 	onNavigate(flushBeforeLeave);
 	onTabLeave(flushBeforeLeave);
+	onTabAttach(flushBeforeLeave);
 
 	$: if (id) {
 		init();
@@ -1770,7 +1785,7 @@ ${content}
 									onCopyToClipboard={async () => {
 										const res = await copyToClipboard(
 											activePage.content.md,
-											activePage.content.html,
+											editorHtml,
 											true
 										).catch((error) => {
 											toast.error(`${error}`);
@@ -2221,9 +2236,7 @@ ${content}
 																noteChatExpanded = true;
 																await flushActivePage();
 															}}
-															onInsertToNote={note?.write_access
-																? (content) => inputElement?.insertContent(content)
-																: null}
+															onInsertToNote={note?.write_access ? insertToNote : null}
 															onNewEmbeddedChat={createNoteChat}
 															onCreateEmbeddedChat={createNoteChatOnFirstMessage}
 															onSelectEmbeddedChat={(chatId) => {

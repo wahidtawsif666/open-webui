@@ -32,6 +32,7 @@ from fastapi import HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials
 from open_webui.utils.machines import automation_machine_of, machine_id_of
 from open_webui.constants import ERROR_MESSAGES
+from open_webui.env import BYPASS_MODEL_ACCESS_CONTROL
 from open_webui.events import EVENTS, build_event, publish_event
 from open_webui.internal.db import get_async_db
 from open_webui.models.automations import AutomationCodeResult, AutomationModel, AutomationRuns, Automations
@@ -43,7 +44,7 @@ from open_webui.models.messages import MessageForm
 from open_webui.models.users import Users
 from open_webui.utils.auth import create_token, get_verified_user_by_id, is_verified_user
 from open_webui.utils.misc import parse_duration
-from open_webui.utils.models import get_all_models
+from open_webui.utils.models import check_model_access, get_all_models
 from open_webui.utils.recurrence import (
     _resolve_tz,
     next_n_runs_ns,
@@ -63,7 +64,7 @@ from open_webui.utils.machines import (
     resolve_machine_connection,
 )
 from pydantic_monty import AsyncMonty
-from open_webui.socket.main import get_event_emitter
+from open_webui.socket.main import get_event_emitter, refresh_access
 from open_webui.utils.tool_approval import pending_tool_calls
 
 log = logging.getLogger(__name__)
@@ -146,8 +147,15 @@ async def scheduler_worker_loop(app) -> None:
             # Jitter to spread automation/calendar load across instances; timers keep a tight poll.
             next_scheduler_poll = now + SCHEDULER_POLL_INTERVAL + random.uniform(0, 2)
 
+            config = await Config.get_many(
+                'automations.enable',
+                'calendar.enable',
+                'calendar.subscriptions.enable',
+                'calendar.caldav.enable',
+            )
+
             # Automations
-            if await Config.get('automations.enable'):
+            if config.get('automations.enable'):
                 try:
                     async with get_async_db() as db:
                         batch = await Automations.claim_due(int(time.time_ns()), limit=10, db=db)
@@ -159,14 +167,14 @@ async def scheduler_worker_loop(app) -> None:
                     log.exception('Scheduler: automation error')
 
             # Calendar alerts
-            if await Config.get('calendar.enable'):
+            if config.get('calendar.enable'):
                 try:
                     await _check_calendar_alerts(app)
                 except Exception:
                     log.exception('Scheduler: calendar alert error')
 
                 # Subscribed and CalDAV calendars
-                if await Config.get('calendar.subscriptions.enable') or await Config.get('calendar.caldav.enable'):
+                if config.get('calendar.subscriptions.enable') or config.get('calendar.caldav.enable'):
                     try:
                         from open_webui.utils.calendar import refresh_due_subscribed_calendars
 
@@ -536,6 +544,7 @@ async def _execute_automation(
         folder_id = automation.folder_id
         if folder_id and not await has_folder_write_access(automation.user_id, folder_id):
             await Automations.clear_folder_ids(automation.user_id, [folder_id])
+            await refresh_access()
             folder_id = None
 
         # Generate proper UUIDs for messages (same as frontend)
@@ -875,6 +884,8 @@ async def execute_automation_code(
             builtins = {}
             if source['type'] == 'builtin':
                 model = getattr(request.app.state, 'MODELS', {}).get(action['model_id'])
+                if model and user.role == 'user' and not BYPASS_MODEL_ACCESS_CONTROL:
+                    await check_model_access(user, model)
                 builtins = await get_automation_builtins(request, extra_params, model)
             return await call_tool_source(request, user, source, arguments, extra_params, builtins)
         if not machine.get('server_id'):
@@ -1104,7 +1115,7 @@ async def _check_calendar_alerts(app) -> None:
             ):
                 continue
             time_str = f'in {minutes_until} min' if minutes_until > 0 else 'now'
-            from open_webui.utils.inbox import consume_event
+            from open_webui.utils.inbox import consume_event, eligible_recipients
             from open_webui.models.notifications import emit_changes
 
             alert_event = build_event(
@@ -1130,6 +1141,11 @@ async def _check_calendar_alerts(app) -> None:
             await db.commit()
             await emit_changes(recipients)
             await publish_event(request, alert_event)
+            # Whoever made the event may have lost access to the calendar since.
+            if not await eligible_recipients(
+                {event.user_id: alert_event.event}, 'calendar', event.calendar_id, None, db
+            ):
+                continue
 
         await sio.emit(
             'events',

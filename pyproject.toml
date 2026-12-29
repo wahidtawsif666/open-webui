@@ -7,13 +7,14 @@ authors = [
 license = { file = "LICENSE" }
 dependencies = [
     "fastapi==0.163.2",
+    "starlette==1.11.2",
     "uvicorn[standard]==0.54.0",
     "pydantic==2.13.4",
     "pydantic-monty==1.6.0",
-    "python-multipart==0.0.32",
+    "python-multipart==0.0.37",
     "itsdangerous==2.2.0",
 
-    "python-socketio==5.16.2",
+    "python-socketio==5.20.0",
     "jiter==0.19.0",
     "cryptography==48.0.1",
     "pyotp==2.9.0",
@@ -90,7 +91,7 @@ dependencies = [
 
     "onnxruntime==1.26.0",
     "faster-whisper==1.2.1",
-    "av==14.0.1", # Caution: Set due to FATAL FIPS SELFTEST FAILURE, see discussion https://github.com/open-webui/open-webui/discussions/15720
+    "av==18.1.1", # faster-whisper 1.2.1 breaks on av 19 (#34278)
 
     "youtube-transcript-api==1.2.4",
 
@@ -105,7 +106,7 @@ dependencies = [
     "python3-saml==1.16.0",
 ]
 readme = "README.md"
-requires-python = ">= 3.11, < 3.13.0a1"
+requires-python = ">= 3.11, < 3.14.0a1"
 dynamic = ["version"]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -113,6 +114,7 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Communications :: Chat",
     "Topic :: Multimedia",
 ]
@@ -129,7 +131,7 @@ mariadb = [
 all = [
     "psycopg2-binary==2.9.12",
     "pgvector==0.4.2",
-    "playwright==1.60.0", # Caution: version must match docker-compose.playwright.yaml - Update the docker-compose.yaml if necessary
+    "playwright==1.66.1", # Caution: version must match docker-compose.playwright.yaml - Update the docker-compose.yaml if necessary
     "elasticsearch==9.4.1",
 
     "qdrant-client==1.20.0",

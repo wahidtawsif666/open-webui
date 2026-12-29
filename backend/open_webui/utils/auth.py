@@ -11,7 +11,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from threading import Lock
 from time import monotonic
-from typing import Union
+from typing import Annotated, Union
 
 import bcrypt
 import jwt
@@ -21,6 +21,7 @@ from fastapi import BackgroundTasks, Depends, HTTPException, Request, Response, 
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.env import (
+    DATABASE_USER_ACTIVE_STATUS_UPDATE_INTERVAL,
     ENABLE_BEARER_SESSIONS,
     ENABLE_OTEL,
     ENABLE_PASSWORD_VALIDATION,
@@ -35,7 +36,7 @@ from open_webui.env import (
     pk,
 )
 from open_webui.models.auth_sessions import AuthSessions, session_deadline
-from open_webui.models.auths import Auths
+from open_webui.models.auths import PLACEHOLDER_HASH, Auths
 from open_webui.models.config import Config
 from open_webui.models.users import UserModel, Users
 from open_webui.utils.access_control import has_permission
@@ -200,6 +201,7 @@ def validate_password(password: str) -> bool:
 async def verify_password(plain_password: str, hashed_password: str) -> bool:
     """Verify a password using the algorithm encoded in its hash."""
     if not hashed_password:
+        await verify_password(plain_password, PLACEHOLDER_HASH)
         return False
 
     if hashed_password.startswith('$argon2'):
@@ -219,6 +221,7 @@ async def verify_password(plain_password: str, hashed_password: str) -> bool:
             hashed_password.encode('utf-8'),
         )
     except ValueError:
+        await verify_password(plain_password, PLACEHOLDER_HASH)
         return False
 
 
@@ -238,9 +241,9 @@ def create_token(data: dict, expires_delta: Union[timedelta, None] = None) -> st
     return encoded_jwt
 
 
-def decode_token(token: str) -> dict | None:
+def decode_token(token: str, *, verify_exp: bool = True) -> dict | None:
     try:
-        decoded = jwt.decode(token, SESSION_SECRET, algorithms=[ALGORITHM])
+        decoded = jwt.decode(token, SESSION_SECRET, algorithms=[ALGORITHM], options={'verify_exp': verify_exp})
         return decoded
     except Exception:
         return None
@@ -332,6 +335,7 @@ async def verify_proof(claims: dict, *, browser: bool = False) -> dict:
 
 
 async def _get_user_for_claims(decoded: dict, *, via_cookie: bool) -> UserModel | None:
+    from open_webui.internal.db import get_async_db
     from open_webui.utils.mfa import get_mfa_config, is_mfa_required
 
     user_id = decoded.get('id')
@@ -341,39 +345,37 @@ async def _get_user_for_claims(decoded: dict, *, via_cookie: bool) -> UserModel 
     if not user_id or (human and (not isinstance(session_id, str) or not session_id)):
         return None
     try:
-        auth, user, session = await Auths.get_auth_user_session(user_id, session_id)
+        async with get_async_db() as db:
+            auth, user, session = await Auths.get_auth_user_session(user_id, session_id, db=db)
+            if auth is None or user is None or user.archived_at:
+                return None
+
+            if decoded.get('session_stamp') != auth.session_stamp:
+                return None
+            if session_id:
+                if not session or session.user_id != user_id or session_deadline(session) <= int(time.time()):
+                    return None
+                # Only a validated authorization code can reference a pending session.
+                if token_type == 'session_code':
+                    if session.refresh_token_id is not None or not session.data.get('authorization'):
+                        return None
+                elif session.refresh_token_id is None and session.data.get('type') != 'browser':
+                    return None
+            if human:
+                if not ENABLE_BEARER_SESSIONS and (not via_cookie or session.data.get('type') != 'browser'):
+                    return None
+                # Completed MFA satisfies any MFA policy, so the settings only matter without it.
+                mfa_completed = (
+                    decoded.get('mfa_verified') is True and auth.mfa and auth.mfa.secret and not auth.mfa.reset_required
+                )
+                if not mfa_completed and is_mfa_required(decoded.get('auth_method', ''), await get_mfa_config(db=db)):
+                    return None
+            return user
     except (SQLAlchemyError, ValidationError):
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail='Authentication is temporarily unavailable.',
         ) from None
-    if auth is None or user is None or user.archived_at:
-        return None
-
-    if decoded.get('session_stamp') != auth.session_stamp:
-        return None
-    if session_id:
-        if not session or session.user_id != user_id or session_deadline(session) <= int(time.time()):
-            return None
-        # Only a validated authorization code can reference a pending session.
-        if token_type == 'session_code':
-            if session.refresh_token_id is not None or not session.data.get('authorization'):
-                return None
-        elif session.refresh_token_id is None and session.data.get('type') != 'browser':
-            return None
-    if human:
-        if not ENABLE_BEARER_SESSIONS and (not via_cookie or session.data.get('type') != 'browser'):
-            return None
-        config = await get_mfa_config()
-        if is_mfa_required(decoded.get('auth_method', ''), config):
-            if (
-                decoded.get('mfa_verified') is not True
-                or not auth.mfa
-                or not auth.mfa.secret
-                or auth.mfa.reset_required
-            ):
-                return None
-    return user
 
 
 async def revoke_session(session_id: str, user_id: str) -> bool:
@@ -420,6 +422,20 @@ def get_http_authorization_cred(auth_header: str | None):
         return None
 
 
+def _request_token(request: Request, auth_token: HTTPAuthorizationCredentials | None) -> str | None:
+    if auth_token is not None:
+        return auth_token.credentials
+    if 'token' in request.cookies:
+        return request.cookies.get('token')
+    # Middleware may have supplied credentials via x-api-key.
+    token = getattr(request.state, 'token', None)
+    return token.credentials if token else None
+
+
+class TrustedUserMismatch(HTTPException):
+    """A conflicting proxy identity must not be treated as a missing OAuth session."""
+
+
 async def get_current_user(
     request: Request,
     response: Response,
@@ -442,18 +458,7 @@ async def get_current_user(
         request.state.auth_type = 'tunnel'
         return user
 
-    token = None
-
-    if auth_token is not None:
-        token = auth_token.credentials
-
-    if token is None and 'token' in request.cookies:
-        token = request.cookies.get('token')
-
-    # Fallback to request.state.token (set by middleware, e.g. for x-api-key)
-    if token is None and hasattr(request.state, 'token') and request.state.token:
-        token = request.state.token.credentials
-
+    token = _request_token(request, auth_token)
     if token is None:
         raise HTTPException(status_code=401, detail='Not authenticated')
 
@@ -501,7 +506,7 @@ async def get_current_user(
                 if WEBUI_AUTH_TRUSTED_EMAIL_HEADER:
                     trusted_email = request.headers.get(WEBUI_AUTH_TRUSTED_EMAIL_HEADER, '').lower()
                     if trusted_email and user.email != trusted_email:
-                        raise HTTPException(
+                        raise TrustedUserMismatch(
                             status_code=status.HTTP_401_UNAUTHORIZED,
                             detail='User mismatch. Please sign in again.',
                         )
@@ -517,9 +522,12 @@ async def get_current_user(
                         current_span.set_attribute('client.user.role', user.role)
                         current_span.set_attribute('client.auth.type', 'jwt')
 
-                # Refresh the user's last active timestamp
-                # Fire-and-forget via asyncio.create_task to avoid blocking
-                asyncio.create_task(Users.update_last_active_by_id(user.id))
+                # Passive session lookups (e.g. socket reconnects) are not user activity.
+                if (
+                    response is not None
+                    and time.time() - user.last_active_at >= DATABASE_USER_ACTIVE_STATUS_UPDATE_INTERVAL
+                ):
+                    asyncio.create_task(Users.update_last_active_by_id(user.id))
 
             # Scope-backed, so outer middleware (audit) can reuse the resolved user
             request.state.user = user
@@ -531,19 +539,12 @@ async def get_current_user(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail=ERROR_MESSAGES.UNAUTHORIZED,
             )
-    except Exception as e:
-        # Delete the token cookie
-        if request.cookies.get('token'):
-            response.delete_cookie('token')
-
-        if request.cookies.get('oauth_id_token'):
-            response.delete_cookie('oauth_id_token')
-
-        # Delete OAuth session if present
-        if request.cookies.get('oauth_session_id'):
-            response.delete_cookie('oauth_session_id')
-
-        raise e
+    except Exception:
+        if response is not None:
+            for name in ('token', 'oauth_id_token', 'oauth_session_id'):
+                if request.cookies.get(name):
+                    response.delete_cookie(name)
+        raise
 
 
 def check_api_key_endpoint(request, config_values):
@@ -617,7 +618,7 @@ def is_verified_user(user: UserModel | None) -> bool:
     return user is not None and not user.archived_at and user.role in VERIFIED_USER_ROLES
 
 
-def get_verified_user(user=Depends(get_current_user)):
+async def get_verified_user(user=Depends(get_current_user)):
     if not is_verified_user(user):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -626,10 +627,13 @@ def get_verified_user(user=Depends(get_current_user)):
     return user
 
 
-async def get_verified_user_by_token(token: str, *, via_cookie: bool = False):
+async def get_verified_user_by_token(token: str, *, via_cookie: bool = False, verify_exp: bool = True):
     """Resolve a verified user from a raw token, for WebSocket handshakes that run outside the HTTP dependency chain."""
-    decoded = decode_token(token)
+    decoded = decode_token(token, verify_exp=verify_exp)
     if decoded is None or 'id' not in decoded:
+        return None
+    # Only a session has a deadline of its own to fall back on.
+    if not verify_exp and 'sid' not in decoded:
         return None
 
     user = await get_token_user(decoded, via_cookie=via_cookie)
@@ -650,32 +654,27 @@ async def get_verified_user_by_id(user_id: str | None):
     return user
 
 
-async def get_optional_verified_user_from_request(request: Request):
-    token = None
-    auth_token = get_http_authorization_cred(request.headers.get('Authorization'))
-    if auth_token:
-        token = auth_token.credentials
-    if token is None:
-        token = request.cookies.get('token')
-    if token is None and getattr(request.state, 'token', None):
-        token = request.state.token.credentials
-    if not token:
-        return None
+async def get_optional_verified_user(
+    request: Request,
+    response: Response = None,
+    background_tasks: BackgroundTasks = None,
+    auth_token: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_security)] = None,
+) -> UserModel | None:
+    """Direct callers have no FastAPI dependency injection or response to modify."""
+    if response is None and auth_token is None:
+        auth_token = get_http_authorization_cred(request.headers.get('Authorization'))
 
     try:
-        if token.startswith('sk-'):
-            user = await get_current_user_by_api_key(request, token)
-            return user if is_verified_user(user) else None
-
-        return await get_verified_user_by_token(
-            token,
-            via_cookie=auth_token is None and 'token' in request.cookies,
-        )
-    except HTTPException:
+        user = await get_current_user(request, response, background_tasks, auth_token)
+    except HTTPException as exc:
+        if response is None and isinstance(exc, TrustedUserMismatch):
+            raise
         return None
 
+    return user if is_verified_user(user) else None
 
-def get_admin_user(user=Depends(get_current_user)):
+
+async def get_admin_user(user=Depends(get_current_user)):
     if user.role != 'admin':
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

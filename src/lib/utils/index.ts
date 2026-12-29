@@ -23,8 +23,6 @@ import { TTS_RESPONSE_SPLIT } from '$lib/types';
 import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.mjs?url';
 
 import { marked } from 'marked';
-import markedExtension from '$lib/utils/marked/extension';
-import markedKatexExtension from '$lib/utils/marked/katex-extension';
 import { decode } from 'html-entities';
 
 // Helper functions
@@ -637,13 +635,7 @@ export const copyToClipboard = async (text, html = null, formatted = false) => {
 	if (formatted) {
 		let styledHtml = '';
 		if (!html) {
-			const options = {
-				throwOnError: false
-			};
-			marked.use(markedKatexExtension(options));
-			marked.use(markedExtension(options));
 			// DEVELOPER NOTE: Go to `$lib/components/chat/Messages/Markdown.svelte` to add extra markdown extensions for rendering.
-
 			const htmlContent = marked.parse(text);
 
 			// Add basic styling to make the content look better when pasted
@@ -1897,8 +1889,8 @@ export const nameToId = (name: string): string => {
 };
 
 export const extractInputVariables = (text: string): Record<string, any> => {
-	const regex = /{{\s*([^|}\s]+)\s*\|\s*([^}]+)\s*}}/g;
-	const regularRegex = /{{\s*([^|}\s]+)\s*}}/g;
+	const regex = /{{\s*([^|{}\s]+)\s*\|([^{}]+)}}/g;
+	const regularRegex = /{{\s*([^|{}\s]+)\s*}}/g;
 	const variables: Record<string, any> = {};
 	let match;
 	// Use exec() loop instead of matchAll() for better compatibility
@@ -2467,6 +2459,40 @@ export const sanitizeSvg = (svg: string): string => {
 	}
 };
 
+/** Reduces document HTML to its content. Render it with `scopedHtml` when it keeps its style sheets. */
+export const sanitizeDocument = (html: string, keepStyles = false): string => {
+	const disableControls = (node: Element) => {
+		if (node.matches('button, select, textarea, input:not([type="checkbox"])')) {
+			node.setAttribute('disabled', '');
+		}
+	};
+	DOMPurify.addHook('afterSanitizeAttributes', disableControls);
+	try {
+		return DOMPurify.sanitize(html, {
+			FORBID_TAGS: keepStyles ? ['form'] : ['style', 'form', 'label'],
+			FORBID_ATTR: ['required']
+		});
+	} finally {
+		DOMPurify.removeHook('afterSanitizeAttributes', disableControls);
+	}
+};
+
+/** Renders sanitized HTML whose style sheets only reach HTML rendered this way. */
+export const scopedHtml = (node: HTMLElement, html: string) => {
+	node.classList.add('scoped-html');
+	const render = (source: string) => {
+		const template = document.createElement('template');
+		template.innerHTML = source;
+		for (const style of template.content.querySelectorAll('style')) {
+			const css = cssRules(style.textContent).join('').replaceAll(':root', '&');
+			style.textContent = `@scope (.scoped-html) {:where(:scope) {${css}}}`;
+		}
+		node.replaceChildren(template.content);
+	};
+	render(html);
+	return { update: render };
+};
+
 const configStrings = (value: any): string[] => {
 	if (typeof value === 'string') {
 		return [value];
@@ -2501,6 +2527,17 @@ export const renderMermaidDiagram = async (
 			throw new Error('External resource loading is disabled for rendered diagrams');
 		}
 
+		if (diagram.type === 'eventmodeling') {
+			// Diagrams of this type share one db, so keep its original getState.
+			const getState = (diagram.db.originalGetState ??= diagram.db.getState);
+			diagram.db.getState = () => {
+				const state = getState();
+				for (const box of state.boxes) {
+					box.text = DOMPurify.sanitize(box.text, { ALLOWED_TAGS: [] });
+				}
+				return state;
+			};
+		}
 		const { svg } = await mermaid.render(id, code);
 		return sanitizeSvg(svg);
 	} finally {
@@ -2733,15 +2770,63 @@ export const getChangedKeys = (
 // A catalog.openwebui.com logo, embedded once so avatars never load it from the catalog. It sits on a white rounded
 // square, so black logos show in both themes. SVG, PNG, JPEG or WebP; undefined if it can't be fetched.
 export const catalogLogoImage = async (url: string) => {
-	const logo = await fetch(url)
+	const logo = await fetch(url, { cache: 'no-store' })
 		.then((res) => (res.ok ? res.blob() : null))
 		.catch(() => null);
 	if (!logo) return undefined;
-	const toBase64 = (bytes: Uint8Array) =>
-		btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join(''));
-	const logoData = `data:${logo.type};base64,${toBase64(new Uint8Array(await logo.arrayBuffer()))}`;
-	const tile = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#fff"/><image x="6" y="6" width="20" height="20" href="${logoData}"/></svg>`;
-	return `data:image/svg+xml;base64,${toBase64(new TextEncoder().encode(tile))}`;
+
+	const size = 128;
+	const logoSize = 80;
+	let source = logo;
+	if (logo.type.split(';')[0].trim().toLowerCase() === 'image/svg+xml') {
+		const doc = new DOMParser().parseFromString(await logo.text(), 'image/svg+xml');
+		if (doc.querySelector('parsererror')) return undefined;
+		const svg = doc.documentElement;
+		const viewBox = (svg.getAttribute('viewBox') ?? '')
+			.trim()
+			.split(/[\s,]+/)
+			.map(Number);
+		if (viewBox.length === 4 && viewBox.every(Number.isFinite)) {
+			if (viewBox[2] <= 0 || viewBox[3] <= 0) return undefined;
+			const scale = Math.min(logoSize / viewBox[2], logoSize / viewBox[3]);
+			svg.setAttribute('width', String(Math.max(1, viewBox[2] * scale)));
+			svg.setAttribute('height', String(Math.max(1, viewBox[3] * scale)));
+		} else {
+			for (const attr of ['width', 'height']) {
+				const value = svg.getAttribute(attr)?.trim();
+				if (!value || value.includes('%')) svg.setAttribute(attr, String(logoSize));
+			}
+		}
+		source = new Blob([new XMLSerializer().serializeToString(svg)], { type: 'image/svg+xml' });
+	}
+
+	const objectUrl = URL.createObjectURL(source);
+	try {
+		const img = new Image();
+		img.src = objectUrl;
+		const loaded = await img.decode().then(
+			() => true,
+			() => false
+		);
+		if (!loaded || !img.naturalWidth || !img.naturalHeight) return undefined;
+
+		const canvas = document.createElement('canvas');
+		canvas.width = canvas.height = size;
+		const ctx = canvas.getContext('2d');
+		if (!ctx) return undefined;
+
+		ctx.fillStyle = '#fff';
+		ctx.beginPath();
+		ctx.roundRect(0, 0, size, size, size / 4);
+		ctx.fill();
+		const scale = Math.min(logoSize / img.naturalWidth, logoSize / img.naturalHeight);
+		const drawWidth = img.naturalWidth * scale;
+		const drawHeight = img.naturalHeight * scale;
+		ctx.drawImage(img, (size - drawWidth) / 2, (size - drawHeight) / 2, drawWidth, drawHeight);
+		return canvas.toDataURL('image/png');
+	} finally {
+		URL.revokeObjectURL(objectUrl);
+	}
 };
 
 export const autoResizeTextarea = (textarea: HTMLTextAreaElement) => {

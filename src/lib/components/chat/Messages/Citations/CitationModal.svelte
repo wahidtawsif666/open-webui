@@ -21,6 +21,7 @@
 	export let citation;
 	export let showPercentage = false;
 	export let showRelevance = true;
+	export let allowEmbeds: boolean = false;
 
 	let mergedDocuments = [];
 
@@ -83,7 +84,7 @@
 <Modal ariaLabel={citation?.source?.name ?? $i18n.t('Citation')} size="lg" bind:show>
 	<div>
 		<div class=" flex justify-between dark:text-base-300 px-4.5 pt-3 pb-2">
-			<div class=" text-sm font-medium self-center flex items-center">
+			<h2 class=" text-sm font-medium self-center flex items-center">
 				{#if citation?.source?.name}
 					{@const document = mergedDocuments?.[0]}
 					{#if document?.metadata?.file_id || isValidHttpUrl(document.source?.url)}
@@ -113,7 +114,7 @@
 				{:else}
 					{$i18n.t('Citation')}
 				{/if}
-			</div>
+			</h2>
 			<button
 				class="self-center rounded-lg py-1 text-base-500 transition hover:text-base-700 dark:text-base-400 dark:hover:text-base-200 px-0"
 				aria-label={$i18n.t('Close citation modal')}
@@ -137,7 +138,10 @@
 									{$i18n.t('Parameters')}
 								</div>
 
-								<Textarea readonly value={JSON.stringify(document.metadata.parameters, null, 2)}
+								<Textarea
+									ariaLabel={$i18n.t('Parameters')}
+									readonly
+									value={JSON.stringify(document.metadata.parameters, null, 2)}
 								></Textarea>
 							</div>
 						{/if}
@@ -186,11 +190,11 @@
 							{#if document.metadata?.html}
 								<iframe
 									class="w-full border-0 h-auto rounded-none"
-									sandbox="{($settings?.iframeSandboxAllowScripts ?? true)
+									sandbox="{allowEmbeds && ($settings?.iframeSandboxAllowScripts ?? true)
 										? 'allow-scripts'
-										: ''}{($settings?.iframeSandboxAllowForms ?? true)
+										: ''}{allowEmbeds && ($settings?.iframeSandboxAllowForms ?? true)
 										? ' allow-forms'
-										: ''}{($settings?.iframeSandboxAllowDownloads ?? true)
+										: ''}{allowEmbeds && ($settings?.iframeSandboxAllowDownloads ?? true)
 										? ' allow-downloads'
 										: ''}{($settings?.iframeSandboxAllowSameOrigin ?? false)
 										? ' allow-same-origin'

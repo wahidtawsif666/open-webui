@@ -39,7 +39,7 @@
 	).filter((m) => !(m?.info?.meta?.hidden ?? false));
 </script>
 
-<Dropdown bind:show={showDropdown} {side} {align}>
+<Dropdown role="dialog" ariaLabel={$i18n.t('Model')} bind:show={showDropdown} {side} {align}>
 	<button
 		{disabled}
 		type="button"
@@ -101,13 +101,18 @@
 			/>
 		</div>
 
-		<div class="overflow-y-auto scrollbar-thin max-h-60">
+		<div
+			role={filteredModels.length ? 'menu' : undefined}
+			class="overflow-y-auto scrollbar-thin max-h-60"
+		>
 			<div class="px-2 text-[0.6875rem] text-base-500 py-0.5">
 				{$i18n.t('Models')}
 			</div>
 
 			{#each filteredModels as model (model.id)}
 				<button
+					role="menuitemradio"
+					aria-checked={model_id === model.id}
 					class="h-[1.6875rem] px-2 rounded-xl w-full text-start text-[0.8125rem] {model_id ===
 					model.id
 						? 'text-base-900 dark:text-base-100'

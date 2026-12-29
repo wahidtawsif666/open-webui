@@ -39,18 +39,30 @@ from open_webui.models.models import Models
 from open_webui.utils.tether import RelayClient, get_tether_connections
 from open_webui.models.users import UserModel
 from open_webui.socket.utils import RedisDict
-from open_webui.utils.access_control import check_model_access, get_model_info, has_connection_access, has_permission
+from open_webui.utils.access_control import (
+    check_model_access,
+    get_model_info,
+    has_connection_access,
+    has_permission,
+    resolve_model_id,
+)
 from open_webui.utils.anthropic import ANTHROPIC_VERSION, get_anthropic_models, is_anthropic_url, strip_cache_control
 from open_webui.utils.audit import set_audit_model
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.utils.cache import cached
-from open_webui.utils.headers import bearer_auth_header, get_headers_and_cookies, include_user_info_headers
+from open_webui.utils.headers import (
+    STRIPPED_HOST_HEADERS,
+    bearer_auth_header,
+    get_headers_and_cookies,
+    include_user_info_headers,
+)
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import convert_logit_bias_input_to_json, get_provider_function, merge_tool_call_batches
 from open_webui.utils.model_ids import strip_provider_model_prefix
 from open_webui.utils.payload import (
     apply_model_params_to_body_openai,
     apply_system_prompt_to_body,
+    normalize_payload_keys,
 )
 from open_webui.utils.response import convert_responses_usage_to_chat_completions, get_responses_finish_reason
 from open_webui.utils.session_pool import (
@@ -74,14 +86,16 @@ log = logging.getLogger(__name__)
 # clients to attempt decompression of an already-decoded payload, resulting
 # in ZlibError.  See https://github.com/aio-libs/aiohttp/issues/4462.
 # Also drop server and date: uvicorn adds its own and forwarding both duplicates them.
-_STRIP_PROXY_HEADERS = frozenset({'content-encoding', 'content-length', 'transfer-encoding', 'server', 'date'})
+_STRIP_PROXY_HEADERS = frozenset(
+    {'content-encoding', 'content-length', 'transfer-encoding', 'server', 'date', *STRIPPED_HOST_HEADERS}
+)
 _MODEL_LIST_TIMEOUT = aiohttp.ClientTimeout(total=AIOHTTP_CLIENT_TIMEOUT_MODEL_LIST)
 _UNSUPPORTED_OPENAI_MODEL_KEYWORDS = ('babbage', 'dall-e', 'davinci', 'embedding', 'tts', 'whisper')
 BASE_MODELS_CACHE_KEY = f'{REDIS_KEY_PREFIX}:models:base'
 
 
 def _clean_proxy_headers(raw_headers) -> dict:
-    """Return a copy of *raw_headers* without the encoding, server and date headers."""
+    """Return a copy of *raw_headers* without the _STRIP_PROXY_HEADERS entries."""
     return {k: v for k, v in raw_headers.items() if k.lower() not in _STRIP_PROXY_HEADERS}
 
 
@@ -450,7 +464,7 @@ async def get_anthropic_request_target(request: Request, form_data: dict, user: 
             headers.pop('Authorization', None)
             headers.setdefault('x-api-key', key)
 
-    return requested_model, payload, url, key, headers, cookies
+    return requested_model, normalize_payload_keys(payload), url, key, headers, cookies
 
 
 async def count_anthropic_tokens(request: Request, form_data: dict, user: UserModel) -> int:
@@ -905,7 +919,7 @@ async def get_models(request: Request, url_idx: int | None = None, user=Depends(
             raise HTTPException(status_code=500, detail=error_detail)
 
     if user.role == 'user' and not BYPASS_MODEL_ACCESS_CONTROL:
-        models['data'] = await get_filtered_models(models, user)
+        models = {**models, 'data': await get_filtered_models(models, user)}
 
     return models
 
@@ -1110,6 +1124,8 @@ async def verify_connection(
 
                 return response_data
 
+    except aiohttp.RedirectClientError as e:
+        raise HTTPException(status_code=500, detail=str(e))
     except aiohttp.ClientError as e:
         # ClientError covers all aiohttp requests issues
         log.exception(f'Client error: {str(e)}')
@@ -1510,9 +1526,15 @@ async def generate_chat_completion(
 
     model_id = form_data.get('model')
     set_audit_model(model_id)
-    model_info = await get_model_info(request, model_id)
     # The user's own connection, reached through their Tether. Only they can resolve it.
-    tether_model = None if model_info else await get_tether_model(request, user, model_id)
+    tether_model = await get_tether_model(request, user, model_id)
+    if tether_model is not None and not request.app.state.MODELS:
+        from open_webui.utils.models import get_all_models as get_all_app_models
+
+        await get_all_app_models(request, user=user)
+        if request.app.state.MODELS.get(model_id) is not None:
+            tether_model = None
+    model_info = None if tether_model is not None else await get_model_info(request, model_id)
 
     # Check model info and override the payload
     if model_info:
@@ -1669,7 +1691,7 @@ async def generate_chat_completion(
     if not is_streaming_request:
         payload.pop('stream_options', None)
 
-    payload = JSONCodec.dumps(payload)
+    payload = JSONCodec.dumps(normalize_payload_keys(payload))
 
     r = None
     streaming = False
@@ -1792,20 +1814,27 @@ async def embeddings(request: Request, form_data: dict, user):
     """
     # Find correct backend url/key based on model
     model_id = form_data.get('model')
-    # Check if model is already in app state cache to avoid expensive get_all_models() call
-    models = request.app.state.OPENAI_MODELS
-    if not models or model_id not in models:
-        await get_all_models(request, user=user)
+    tether_model = await get_tether_model(request, user, model_id)
+    relay = None
+    if tether_model is not None:
+        url, key, api_config = tether_model['base_url'], '', {}
+        relay = RelayClient(user.id, tether_model['service'])
+    else:
+        model_id = form_data['model'] = await resolve_model_id(request, user, model_id)
+        # Check if model is already in app state cache to avoid expensive get_all_models() call
         models = request.app.state.OPENAI_MODELS
-    if model_id not in models:
-        raise HTTPException(status_code=404, detail=ERROR_MESSAGES.MODEL_NOT_FOUND(model_id))
-    idx = models[model_id]['urlIdx']
+        if not models or model_id not in models:
+            await get_all_models(request, user=user)
+            models = request.app.state.OPENAI_MODELS
+        if model_id not in models:
+            raise HTTPException(status_code=404, detail=ERROR_MESSAGES.MODEL_NOT_FOUND(model_id))
+        idx = models[model_id]['urlIdx']
 
-    url, key, api_config = await get_openai_connection(idx)
+        url, key, api_config = await get_openai_connection(idx)
 
     form_data['model'] = strip_provider_model_prefix(form_data['model'], api_config.get('prefix_id'))
     # Prepare payload/body
-    body = JSONCodec.dumps(form_data)
+    body = JSONCodec.dumps(normalize_payload_keys(form_data))
 
     r = None
     streaming = False
@@ -1834,7 +1863,7 @@ async def embeddings(request: Request, form_data: dict, user):
     requested_model = form_data.get('model')
 
     try:
-        session = await get_session()
+        session = relay or await get_session()
         r = await session.request(
             method='POST',
             url=embeddings_url,
@@ -1848,7 +1877,7 @@ async def embeddings(request: Request, form_data: dict, user):
         if 'text/event-stream' in r.headers.get('Content-Type', ''):
             streaming = True
             return StreamingResponse(
-                stream_wrapper(r, passthrough=True),
+                stream_wrapper(r, relay, passthrough=True),
                 status_code=r.status,
                 headers=_clean_proxy_headers(r.headers),
             )
@@ -1884,7 +1913,7 @@ async def embeddings(request: Request, form_data: dict, user):
         )
     finally:
         if not streaming:
-            await cleanup_response(r)
+            await cleanup_response(r, relay)
 
 
 class ResponsesForm(BaseModel):
@@ -1924,7 +1953,7 @@ async def responses(
     set_audit_model(model_id)
 
     # Enforce per-model access control
-    await check_model_access(user, await get_model_info(request, model_id), BYPASS_MODEL_ACCESS_CONTROL)
+    model_id = payload['model'] = await resolve_model_id(request, user, model_id)
 
     models = request.app.state.OPENAI_MODELS
     if not models or model_id not in models:
@@ -1937,7 +1966,7 @@ async def responses(
     url, key, api_config = await get_openai_connection(idx)
 
     payload['model'] = strip_provider_model_prefix(payload['model'], api_config.get('prefix_id'))
-    body = JSONCodec.dumps(payload)
+    body = JSONCodec.dumps(normalize_payload_keys(payload))
 
     r = None
     streaming = False

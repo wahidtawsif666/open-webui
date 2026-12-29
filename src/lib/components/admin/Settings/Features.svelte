@@ -69,6 +69,10 @@
 		FOLDER_MAX_FILE_COUNT: $i18n.t('settings.admin.general.folderMaxFileCount.label'),
 		ENABLE_MEMORIES: $i18n.t('settings.admin.general.memories.label'),
 		ENABLE_MEMORY_SYSTEM_CONTEXT: $i18n.t('settings.admin.general.memorySystemContext.label'),
+		ENABLE_MEMORY_BACKGROUND_REVIEW: $i18n.t('settings.admin.general.memoryBackgroundReview.label'),
+		MEMORIES_REVIEW_INTERVAL_TURNS: $i18n.t('settings.admin.general.memoryReviewInterval.label'),
+		MEMORIES_USER_CHAR_LIMIT: $i18n.t('settings.admin.general.memoryUserCharLimit.label'),
+		MEMORIES_CONTEXT_CHAR_LIMIT: $i18n.t('settings.admin.general.memoryContextCharLimit.label'),
 		ENABLE_SKILL_LAZY_LOADING: $i18n.t('settings.admin.general.skillLazyLoading.label'),
 		SKILL_CONTENT_MAX_CHARS: $i18n.t('settings.admin.general.skillContentMaxChars.label'),
 		SKILL_PREVIEW_MAX_CHARS: $i18n.t('settings.admin.general.skillPreviewMaxChars.label'),
@@ -482,6 +486,66 @@
 							ariaLabelledbyId={labelId}
 						/>
 					</AdminSettingRow>
+					{#if adminConfig.ENABLE_MEMORY_SYSTEM_CONTEXT}
+						<AdminSettingRow
+							label={$i18n.t('settings.admin.general.memoryUserCharLimit.label')}
+							description={$i18n.t('settings.admin.general.memoryUserCharLimit.description')}
+							labelClassName="text-base-500 dark:text-base-400"
+							let:labelId
+						>
+							<input
+								id={`${labelId}-control`}
+								class="{inputClass} w-28!"
+								type="number"
+								min="1"
+								step="1"
+								bind:value={adminConfig.MEMORIES_USER_CHAR_LIMIT}
+							/>
+						</AdminSettingRow>
+						<AdminSettingRow
+							label={$i18n.t('settings.admin.general.memoryContextCharLimit.label')}
+							description={$i18n.t('settings.admin.general.memoryContextCharLimit.description')}
+							labelClassName="text-base-500 dark:text-base-400"
+							let:labelId
+						>
+							<input
+								id={`${labelId}-control`}
+								class="{inputClass} w-28!"
+								type="number"
+								min="1"
+								step="1"
+								bind:value={adminConfig.MEMORIES_CONTEXT_CHAR_LIMIT}
+							/>
+						</AdminSettingRow>
+					{/if}
+					<AdminSettingRow
+						label={$i18n.t('settings.admin.general.memoryBackgroundReview.label')}
+						description={$i18n.t('settings.admin.general.memoryBackgroundReview.description')}
+						labelClassName="text-base-500 dark:text-base-400"
+						let:labelId
+					>
+						<Switch
+							bind:state={adminConfig.ENABLE_MEMORY_BACKGROUND_REVIEW}
+							ariaLabelledbyId={labelId}
+						/>
+					</AdminSettingRow>
+					{#if adminConfig.ENABLE_MEMORY_BACKGROUND_REVIEW}
+						<AdminSettingRow
+							label={$i18n.t('settings.admin.general.memoryReviewInterval.label')}
+							description={$i18n.t('settings.admin.general.memoryReviewInterval.description')}
+							labelClassName="text-base-500 dark:text-base-400"
+							let:labelId
+						>
+							<input
+								id={`${labelId}-control`}
+								class="{inputClass} w-28!"
+								type="number"
+								min="1"
+								step="1"
+								bind:value={adminConfig.MEMORIES_REVIEW_INTERVAL_TURNS}
+							/>
+						</AdminSettingRow>
+					{/if}
 				{/if}
 				<AdminSettingRow
 					label={$i18n.t('settings.admin.general.comments.label')}
@@ -508,10 +572,12 @@
 					<Switch bind:state={adminConfig.ENABLE_COMMUNITY_SHARING} ariaLabelledbyId={labelId} />
 				</AdminSettingRow>
 				<AdminSettingField
+					forId="response-watermark"
 					label={$i18n.t('settings.admin.general.responseWatermark.label')}
 					description={$i18n.t('settings.admin.general.responseWatermark.description')}
 				>
 					<Textarea
+						id="response-watermark"
 						className={textareaClass}
 						placeholder={$i18n.t('Enter a watermark for the response. Leave empty for none.')}
 						bind:value={adminConfig.RESPONSE_WATERMARK}
@@ -614,10 +680,12 @@
 					</AdminSettingRow>
 
 					<AdminSettingField
+						forId="context-compaction-prompt"
 						label={$i18n.t('settings.admin.interface.contextCompactionPrompt.label')}
 						description={$i18n.t('settings.admin.interface.contextCompactionPrompt.description')}
 					>
 						<Textarea
+							id="context-compaction-prompt"
 							className={textareaClass}
 							bind:value={chatConfig.CONTEXT_COMPACTION_PROMPT_TEMPLATE}
 							maxSize={300}
